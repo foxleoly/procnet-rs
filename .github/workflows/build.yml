@@ -10,41 +10,50 @@ permissions:
   contents: write
 
 jobs:
-  # Linux procnet (eBPF kernel side + userspace CLI)
+  # Linux：双架构都在 ubuntu-24.04（x86）上构建。
+  # x86_64 直编；aarch64 用 gcc 交叉工具链。eBPF 对象是 bpfel 通用格式，编一次共用。
   linux:
     name: Linux ${{ matrix.arch }}
-    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         arch: [x86_64, aarch64]
-    env:
-      RUSTUP_TOOLCHAIN: stable
+        target:
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install stable + nightly (for eBPF)
+      - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
 
-      - name: Install nightly with bpfel target + rust-src
+      - name: Install nightly (bpfel + rust-src)
         run: |
           rustup toolchain install nightly --profile minimal
-          rustup target add bpfel-unknown-none --toolchain nightly
-          rustup component add rust-src --toolchain nightly
+          rustup +nightly target add bpfel-unknown-none
+          rustup +nightly component add rust-src
 
-      - name: Build eBPF object (nightly, per rust-toolchain.toml)
+      - name: Install cross toolchain (aarch64)
+        if: matrix.arch == 'aarch64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Add host target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Build eBPF object (nightly, bpfel)
         working-directory: ebpf
         run: cargo +nightly build --release
 
-      - name: Build CLI (stable, embeds the eBPF object)
-        run: cargo +stable build --release -p procnet
+      - name: Build CLI (stable)
+        run: cargo +stable build --release --target ${{ matrix.target }} -p procnet
 
       - name: Package
         run: |
           mkdir -p dist/procnet-linux-${{ matrix.arch }}
-          cp target/release/procnet dist/procnet-linux-${{ matrix.arch }}/
+          cp target/${{ matrix.target }}/release/procnet dist/procnet-linux-${{ matrix.arch }}/
           cd dist/procnet-linux-${{ matrix.arch }}
           tar czf ../../procnet-linux-${{ matrix.arch }}.tar.gz procnet
 
@@ -53,14 +62,10 @@ jobs:
           name: procnet-linux-${{ matrix.arch }}
           path: procnet-linux-${{ matrix.arch }}.tar.gz
 
-  # macOS procnet-mac (nettop backend, no eBPF, stable is enough)
+  # macOS：只做 aarch64（macos-14 是 Apple Silicon），x86 Mac 产物没人用，省一个排队 slot。
   mac:
-    name: macOS ${{ matrix.arch }}
-    runs-on: ${{ matrix.arch == 'aarch64' && 'macos-14' || 'macos-13' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x86_64, aarch64]
+    name: macOS aarch64
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
@@ -72,17 +77,17 @@ jobs:
 
       - name: Package
         run: |
-          mkdir -p dist/procnet-mac-${{ matrix.arch }}
-          cp target/release/procnet-mac dist/procnet-mac-${{ matrix.arch }}/
-          cd dist/procnet-mac-${{ matrix.arch }}
-          tar czf ../../procnet-mac-${{ matrix.arch }}.tar.gz procnet-mac
+          mkdir -p dist/procnet-mac-aarch64
+          cp target/release/procnet-mac dist/procnet-mac-aarch64/
+          cd dist/procnet-mac-aarch64
+          tar czf ../../procnet-mac-aarch64.tar.gz procnet-mac
 
       - uses: actions/upload-artifact@v4
         with:
-          name: procnet-mac-${{ matrix.arch }}
-          path: procnet-mac-${{ matrix.arch }}.tar.gz
+          name: procnet-mac-aarch64
+          path: procnet-mac-aarch64.tar.gz
 
-  # Aggregate the 4 artifacts -> attach to release tag
+  # 聚合 3 个产物 → release tag
   release:
     name: Release
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -96,7 +101,7 @@ jobs:
       - name: Collect
         run: |
           mkdir -p out
-          find dist -name '*.tar.gz' -exec cp {} out/ \\;
+          find dist -name '*.tar.gz' -exec cp {} out/ \;
           ls -la out/
 
       - name: Create/Update Release
@@ -107,3 +112,6 @@ jobs:
           draft: false
           files: out/*.tar.gz
           generate_release_notes: true
+
+          # 同名 tag 已存在（重跑）时覆盖更新，避免 409
+          overwrite: true
