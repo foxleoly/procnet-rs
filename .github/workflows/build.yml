@@ -28,14 +28,24 @@ jobs:
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install nightly (rust-src + bpf-linker)
+      - name: Install nightly (rust-src for bpfel build-std)
         # bpfel-unknown-none 自 2026 nightly 起无预构建 target，
-        # 靠 ebpf/.cargo/config.toml 的 [unstable] build-std=["core"] + rust-src 从源码构建；
-        # eBPF 链接需要 bpf-linker（cargo 装的，CI 上没有，必须显式装）。
+        # 靠 ebpf/.cargo/config.toml 的 [unstable] build-std=["core"] + rust-src 从源码构建。
         run: |
           rustup toolchain install nightly --profile minimal
           rustup +nightly component add rust-src
-          cargo install bpf-linker
+
+      - name: Install bpf-linker (prebuilt musl binary)
+        # aya-rs/bpf-linker 提供预编译 musl 静态 binary，cargo install 从源码编会因
+        # LLVM/系统依赖失败——直接下 release 二进制。
+        run: |
+          curl -sL https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
+            -o /tmp/bpf-linker.tar.zst
+          sudo unshare -U -r sh -c "mkdir -p /root/.local/bin && tar --zstd -xf /tmp/bpf-linker.tar.zst -C /root/.local/bin && chmod +x /root/.local/bin/bpf-linker"
+          echo '/root/.local/bin' >> ~/.bashrc
+          export PATH="/root/.local/bin:$PATH"
+          ln -sf /root/.local/bin/bpf-linker /usr/local/bin/bpf-linker
+          bpf-linker --version
 
       - name: Install cross toolchain (aarch64)
         if: matrix.arch == 'aarch64'
