@@ -44,6 +44,87 @@ fn main() -> Result<()> {
             }
             run_asn(&args[1..])
         }
+        "whois" => {
+            if args.len() < 2 {
+                bail!("用法: procnet whois <ip>...（深查，逐个走在线源）");
+            }
+            run_whois(&args[1..])
+        }
+        "config" => {
+            let sub = args.get(1).map(|s| s.as_str()).unwrap_or("list");
+            match sub {
+                "set" => {
+                    if args.len() < 4 {
+                        bail!("用法: procnet config set <源> <key>（源: ipinfo/iplocate/ipip/ipfo）");
+                    }
+                    procnet_core::config::set(&args[2], &args[3])?;
+                    println!("已写入: {}={}", args[2], procnet_core::config::mask(&args[3]));
+                }
+                "rm" => {
+                    if args.len() < 3 {
+                        bail!("用法: procnet config rm <源>");
+                    }
+                    procnet_core::config::rm(&args[2])?;
+                    println!("已删除: {}", args[2]);
+                }
+                "list" => {
+                    let cfg = procnet_core::config::load()?;
+                    let d = procnet_core::config::describe(&cfg);
+                    if d.is_empty() {
+                        println!("（未配置任何源的 key；免 key 源: ip-api/RIPEstat/iplocate(单查)/ipinfo(匿名)/ip138）");
+                    } else {
+                        for (s, k) in d {
+                            println!("{:<10} {}", s, k.unwrap_or_default());
+                        }
+                    }
+                }
+                "test" => {
+                    if args.len() < 3 {
+                        bail!("用法: procnet config test <源>");
+                    }
+                    test_source(&args[2])?;
+                }
+                other => bail!("config 子命令: set / rm / list / test（得到: {other}）"),
+            }
+            Ok(())
+        }
+        "log" => {
+            let interval = parse_secs(args.get(1), 2)?;
+            let duration = parse_secs(args.get(2), 0)?;
+            run_log(interval, duration)
+        }
+        "query" => {
+            let mut last: i64 = 3600;
+            let mut pid: u32 = 0;
+            let mut by_peer = false;
+            let mut top: usize = 15;
+            let a: Vec<String> = args.iter().skip(1).cloned().collect();
+            let mut i = 0;
+            while i < a.len() {
+                match a[i].as_str() {
+                    "--pid" => {
+                        pid = a.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0);
+                        i += 2;
+                    }
+                    "--last" => {
+                        last = a.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(3600);
+                        i += 2;
+                    }
+                    "--by" => {
+                        if let Some(v) = a.get(i + 1) {
+                            by_peer = v == "peer";
+                            i += 2;
+                        }
+                    }
+                    "--top" => {
+                        top = a.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(15);
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            run_query(pid, last, by_peer, top)
+        }
         "-h" | "--help" | "help" => {
             usage();
             Ok(())
@@ -73,7 +154,11 @@ fn usage() {
     println!("  procnet peers [秒]     每进程 × 目的IP:端口 + ASN 归属（默认 5 秒，需 root）");
     println!("  procnet watch          每 2 秒增量刷新（需 root）");
     println!("  procnet iface [秒]     按网卡流量（读 /proc/net/dev，无需 root）");
-    println!("  procnet asn <ip>...    单次 IP→ASN 查询（无需 root）");
+    println!("  procnet asn <ip>...    单次 IP→ASN（本地缓存→ip-api→兜底源，无需 root）");
+    println!("  procnet whois <ip>...  IP 深查（逐个走在线源，需配 key）");
+    println!("  procnet config set <源> <key> | rm <源> | list | test <源>");
+    println!("  procnet log [间隔秒] [持续秒]   周期采集流量增量落 SQLite（需 root）");
+    println!("  procnet query [--pid N] [--last N] [--by peer] [--top N]");
 }
 
 fn require_root() -> Result<()> {
@@ -349,7 +434,7 @@ fn run_asn(ips: &[String]) -> Result<()> {
         }
         public.push(norm);
     }
-    let asn_map = procnet_core::asn::resolve_batch(&public);
+    let (asn_map, src_map) = procnet_core::ipintel::resolve_with_source(&public);
     for ip in &public {
         let cell = match asn_map.get(ip) {
             Some(Some(info)) => info.display(),
@@ -358,11 +443,185 @@ fn run_asn(ips: &[String]) -> Result<()> {
         results.push((ip.clone(), cell));
     }
     for (ip, cell) in &results {
-        println!("{:<20} {}", ip, cell);
+        let s = src_map.get(ip).map(|s| s.as_str()).unwrap_or("-");
+        println!("{:<20} {:<34}  [{s}]", ip, cell);
     }
     if !public.is_empty() {
         println!();
-        println!("# IP 归属数据: ip-api.com");
+        println!("# IP 归属: 本地缓存 → ip-api.com → 兜底源（私网地址不查询）");
+    }
+    Ok(())
+}
+
+/// whois 深查：逐个 IP 走全源链
+fn run_whois(ips: &[String]) -> Result<()> {
+    let (m, src_map) = procnet_core::ipintel::resolve_with_source(ips);
+    for ip in ips {
+        let cell = match m.get(ip) {
+            Some(Some(info)) => info.display(),
+            _ => "-".to_string(),
+        };
+        let s = src_map.get(ip).map(|s| s.as_str()).unwrap_or("-");
+        println!("{:<20} {:<36}  [来源: {s}]", ip, cell);
+    }
+    Ok(())
+}
+
+/// 测试某源可用性（用 8.8.8.8 试查）
+fn test_source(source: &str) -> Result<()> {
+    if !["ipinfo", "iplocate", "ipip", "ipfo"].contains(&source) {
+        bail!("可测试的源: ipinfo/iplocate/ipip/ipfo（ip-api/RIPEstat/ip138 免 key，无需 test）");
+    }
+    let cfg = procnet_core::config::load()?;
+    if !procnet_core::config::has_key(&cfg, source) {
+        bail!("{source} 未配置 key（先: procnet config set {source} <key>）");
+    }
+    let ip = "8.8.8.8".to_string();
+    let (m, s) = procnet_core::ipintel::resolve_with_source(std::slice::from_ref(&ip));
+    match m.get(&ip) {
+        Some(Some(info)) => {
+            println!("{source} OK → {} （来源: {}）", info.display(), s.get(&ip).unwrap_or(&"-".into()))
+        }
+        _ => bail!("{source} 查询 8.8.8.8 失败——检查 key 是否有效或网络可达"),
+    }
+    Ok(())
+}
+
+/// log 模式：周期读 eBPF，把增量写 SQLite
+fn run_log(interval: usize, duration: usize) -> Result<()> {
+    require_root()?;
+    let mut bpf = load_bpf()?;
+    let now0 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as i64;
+    let end_at = if duration == 0 { i64::MAX } else { now0 + duration as i64 };
+    println!(
+        "log 模式：每 {interval}s 采集，持续 {duration}s（0=Ctrl-C），写入 SQLite（dirs::config_dir/procnet/procnet.db）"
+    );
+    let mut conn = procnet_core::db::open()?;
+    eprintln!("[log] 数据库: {}", procnet_core::db::db_path().unwrap_or_default().display());
+    let mut prev_proc: HashMap<u64, (u64, u64)> = HashMap::new();
+    let mut prev_peer: HashMap<(u64, PeerKey), (u64, u64)> = HashMap::new();
+    loop {
+        std::thread::sleep(Duration::from_secs(interval as u64));
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0) as i64;
+        if ts > end_at {
+            break;
+        }
+        let procs = read_procs(&mut bpf)?;
+        let peers = read_peers(&mut bpf)?;
+        let mut rows: Vec<(u32, String, u64, u64)> = Vec::new();
+        for (pid_tgid, v) in &procs {
+            let p = prev_proc.get(pid_tgid).copied().unwrap_or((0, 0));
+            rows.push((
+                *pid_tgid as u32,
+                comm_of(&v.comm),
+                v.tx.saturating_sub(p.0),
+                v.rx.saturating_sub(p.1),
+            ));
+        }
+        if let Err(e) = procnet_core::db::insert_traffic(&mut conn, ts, &rows) {
+            eprintln!("[log] 写 traffic 失败: {e}");
+        }
+        // 回读验证
+        let n = procnet_core::db::count_traffic_since(&conn, ts).unwrap_or(0);
+        eprintln!("[log] ts={ts} 回读 traffic 新写入 {n} 行（本次 rows={}）", rows.len());
+        let comm_by_pid: HashMap<u64, [u8; 16]> =
+            procs.iter().map(|(k, v)| (*k, v.comm)).collect();
+        let mut prows: Vec<(u32, String, String, u64, u64)> = Vec::new();
+        for (k, v) in &peers {
+            let key = (k.pid_tgid, *k);
+            let p = prev_peer.get(&key).copied().unwrap_or((0, 0));
+            let comm = comm_by_pid
+                .get(&k.pid_tgid)
+                .map(|c| comm_of(c))
+                .unwrap_or_else(|| "?".to_string());
+            let peer = dst_ip(k.family, &k.daddr)
+                .map(|ip| format!("{}:{}", ip, u16::from_be(k.dport)))
+                .unwrap_or_else(|| format!("<family={}>", k.family));
+            prows.push((
+                k.pid_tgid as u32,
+                comm,
+                peer,
+                v.tx.saturating_sub(p.0),
+                v.rx.saturating_sub(p.1),
+            ));
+        }
+        if let Err(e) = procnet_core::db::insert_peer_traffic(&mut conn, ts, &prows) {
+            eprintln!("[log] 写 peer_traffic 失败: {e}");
+        }
+        prev_proc.clear();
+        for (pid_tgid, v) in &procs {
+            prev_proc.insert(*pid_tgid, (v.tx, v.rx));
+        }
+        prev_peer.clear();
+        for (k, v) in &peers {
+            prev_peer.insert((k.pid_tgid, *k), (v.tx, v.rx));
+        }
+        eprintln!(
+            "[log] ts={ts} 进程 {}/{} 已入库",
+            procs.len(),
+            peers.len()
+        );
+    }
+    // 强制把 WAL 合并进主库（避免进程退出时数据留在 -wal 文件）
+    if let Err(e) = procnet_core::db::checkpoint(&mut conn) {
+        eprintln!("[log] WAL checkpoint 失败: {e}");
+    }
+    println!("log 结束。查询: procnet query --last 3600");
+    Ok(())
+}
+
+/// query 模式：从 SQLite 读历史
+fn run_query(pid: u32, last: i64, by_peer: bool, top: usize) -> Result<()> {
+    let conn = procnet_core::db::open()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as i64;
+    let since = now - last;
+    if by_peer {
+        let rows = procnet_core::db::query_peers(&conn, since, pid, top)?;
+        println!(
+            "{:<8} {:<16} {:<32} {:>12} {:>12}",
+            "PID", "COMM", "PEER", "TX", "RX"
+        );
+        if rows.is_empty() {
+            println!("  (近 {last}s 无数据——先跑 procnet log 采集)");
+        }
+        for (tgid, comm, peer, tx, rx) in &rows {
+            println!(
+                "{:<8} {:<16} {:<32} {:>12} {:>12}",
+                tgid,
+                comm,
+                peer,
+                fmt_bytes(*tx as u64),
+                fmt_bytes(*rx as u64)
+            );
+        }
+    } else {
+        let rows = procnet_core::db::query_process(&conn, since, pid)?;
+        println!(
+            "{:<8} {:<16} {:>12} {:>12} {:>12}",
+            "PID", "COMM", "TX", "RX", "TOTAL"
+        );
+        if rows.is_empty() {
+            println!("  (近 {last}s 无数据——先跑 procnet log 采集)");
+        }
+        for (tgid, comm, tx, rx) in &rows {
+            println!(
+                "{:<8} {:<16} {:>12} {:>12} {:>12}",
+                tgid,
+                comm,
+                fmt_bytes(*tx as u64),
+                fmt_bytes(*rx as u64),
+                fmt_bytes((*tx + *rx) as u64)
+            );
+        }
     }
     Ok(())
 }

@@ -8,3 +8,6 @@ edition = "2021"
 
 [workspace.dependencies]
 procnet-types = { path = "types" }
+rusqlite = { version = "0.31", features = ["bundled"] }
+dirs = "5"
+toml = "0.8"

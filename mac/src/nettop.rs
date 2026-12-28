@@ -228,7 +228,7 @@ pub fn run_peers(secs: usize) -> Result<()> {
             ips.push(ip);
         }
     }
-    let asn_map: HashMap<String, Option<AsnInfo>> = procnet_core::asn::resolve_batch(&ips);
+    let asn_map: HashMap<String, Option<AsnInfo>> = procnet_core::ipintel::resolve(&ips);
 
     use procnet_core::fmt::fmt_bytes;
     println!(

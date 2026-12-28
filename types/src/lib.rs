@@ -24,7 +24,7 @@ impl ProcVal {
 /// 每(进程, 对端)聚合。daddr 统一 16 字节：IPv4 存前 4 字节（网络序），IPv6 占满。
 /// 显式 _tail 补齐到 40 字节，与 C 的 sizeof(struct peer_key) 一致。
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PeerKey {
     pub pid_tgid: u64,
     pub family: u32,

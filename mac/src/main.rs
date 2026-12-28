@@ -12,8 +12,6 @@
 mod nettop;
 
 use anyhow::{Result, bail};
-use procnet_core::asn::AsnInfo;
-use std::collections::HashMap;
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -27,6 +25,59 @@ fn main() -> Result<()> {
                 bail!("用法: procnet-mac asn <ip>...");
             }
             run_asn(&args[1..])
+        }
+        "whois" => {
+            if args.len() < 2 {
+                bail!("用法: procnet-mac whois <ip>...");
+            }
+            run_whois(&args[1..])
+        }
+        "config" => {
+            let sub = args.get(1).map(|s| s.as_str()).unwrap_or("list");
+            match sub {
+                "set" => {
+                    if args.len() < 4 {
+                        bail!("用法: procnet-mac config set <源> <key>");
+                    }
+                    procnet_core::config::set(&args[2], &args[3])?;
+                    println!("已写入: {}={}", args[2], procnet_core::config::mask(&args[3]));
+                }
+                "rm" => {
+                    if args.len() < 3 {
+                        bail!("用法: procnet-mac config rm <源>");
+                    }
+                    procnet_core::config::rm(&args[2])?;
+                    println!("已删除: {}", args[2]);
+                }
+                "list" => {
+                    let cfg = procnet_core::config::load()?;
+                    let d = procnet_core::config::describe(&cfg);
+                    if d.is_empty() {
+                        println!("（未配置任何源的 key）");
+                    } else {
+                        for (s, k) in d {
+                            println!("{:<10} {}", s, k.unwrap_or_default());
+                        }
+                    }
+                }
+                "test" => {
+                    if args.len() < 3 {
+                        bail!("用法: procnet-mac config test <源>");
+                    }
+                    let cfg = procnet_core::config::load()?;
+                    if !procnet_core::config::has_key(&cfg, &args[2]) {
+                        bail!("{} 未配置 key", args[2]);
+                    }
+                    let ip = "8.8.8.8".to_string();
+                    let (m, s) = procnet_core::ipintel::resolve_with_source(std::slice::from_ref(&ip));
+                    match m.get(&ip) {
+                        Some(Some(info)) => println!("{} OK → {} （来源: {}）", args[2], info.display(), s.get(&ip).unwrap_or(&"-".into())),
+                        _ => bail!("{} 查询 8.8.8.8 失败", args[2]),
+                    }
+                }
+                other => bail!("config 子命令: set/rm/list/test（得到: {other}）"),
+            }
+            Ok(())
         }
         "-h" | "--help" | "help" => {
             usage();
@@ -86,7 +137,7 @@ fn run_asn(ips: &[String]) -> Result<()> {
         }
         public.push(norm);
     }
-    let asn_map: HashMap<String, Option<AsnInfo>> = procnet_core::asn::resolve_batch(&public);
+    let (asn_map, src_map) = procnet_core::ipintel::resolve_with_source(&public);
     for ip in &public {
         let cell = match asn_map.get(ip) {
             Some(Some(info)) => info.display(),
@@ -95,11 +146,25 @@ fn run_asn(ips: &[String]) -> Result<()> {
         results.push((ip.clone(), cell));
     }
     for (ip, cell) in &results {
-        println!("{:<20} {}", ip, cell);
+        let s = src_map.get(ip).map(|s| s.as_str()).unwrap_or("-");
+        println!("{:<20} {:<34}  [{s}]", ip, cell);
     }
     if !public.is_empty() {
         println!();
-        println!("# IP 归属数据: ip-api.com");
+        println!("# IP 归属: 本地缓存 → ip-api.com → 兜底源（私网地址不查询）");
+    }
+    Ok(())
+}
+
+fn run_whois(ips: &[String]) -> Result<()> {
+    let (m, src_map) = procnet_core::ipintel::resolve_with_source(ips);
+    for ip in ips {
+        let cell = match m.get(ip) {
+            Some(Some(info)) => info.display(),
+            _ => "-".to_string(),
+        };
+        let s = src_map.get(ip).map(|s| s.as_str()).unwrap_or("-");
+        println!("{:<20} {:<36}  [来源: {s}]", ip, cell);
     }
     Ok(())
 }
