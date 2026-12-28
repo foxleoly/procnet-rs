@@ -96,10 +96,11 @@ jobs:
 
   # macOS：只做 aarch64（macos-14 是 Apple Silicon），x86 Mac 产物没人用，省一个排队 slot。
   mac:
-    name: macOS aarch64
-    # macos-14 的 us-default 池对部分账号报 "configuration not supported"，
-    # 用 macos-latest 让 GitHub 自动路由到可用的 Apple Silicon 池。
-    runs-on: macos-latest
+    name: macOS x86_64
+    # 公共 macos-latest(ARM) 池排队常超时被 cancel。先用 macos-13(Intel x86)
+    # 保证 release 能出产物；M 系列 Mac 用户用 Rosetta 跑 x86_64 二进制。
+    # 长期方案：Mac 装 self-hosted runner，改 runs-on: [self-hosted, mac]。
+    runs-on: macos-13
     steps:
       - uses: actions/checkout@v4
 
@@ -111,15 +112,15 @@ jobs:
 
       - name: Package
         run: |
-          mkdir -p dist/procnet-mac-aarch64
-          cp target/release/procnet-mac dist/procnet-mac-aarch64/
-          cd dist/procnet-mac-aarch64
-          tar czf ../../procnet-mac-aarch64.tar.gz procnet-mac
+          mkdir -p dist/procnet-mac-x86_64
+          cp target/release/procnet-mac dist/procnet-mac-x86_64/
+          cd dist/procnet-mac-x86_64
+          tar czf ../../procnet-mac-x86_64.tar.gz procnet-mac
 
       - uses: actions/upload-artifact@v4
         with:
-          name: procnet-mac-aarch64
-          path: procnet-mac-aarch64.tar.gz
+          name: procnet-mac-x86_64
+          path: procnet-mac-x86_64.tar.gz
 
   # 聚合 3 个产物 → release tag
   release:
