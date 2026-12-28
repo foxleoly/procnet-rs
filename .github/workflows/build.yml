@@ -28,7 +28,9 @@ jobs:
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install nightly (bpfel + rust-src)
+      - name: Install nightly (rust-src for bpfel build-std)
+        # bpfel-unknown-none 自 2026 nightly 起无预构建 target，
+        # 靠 ebpf/.cargo/config.toml 的 [unstable] build-std=["core"] + rust-src 从源码构建。
         run: |
           rustup toolchain install nightly --profile minimal
           rustup +nightly component add rust-src
