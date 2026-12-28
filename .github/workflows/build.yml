@@ -36,15 +36,24 @@ jobs:
           rustup +nightly component add rust-src
 
       - name: Install bpf-linker (prebuilt musl binary)
-        # aya-rs/bpf-linker 提供预编译 musl 静态 binary，cargo install 从源码编会因
-        # LLVM/系统依赖失败——直接下 release 二进制。
+        # aya-rs/bpf-linker 提供预编译 musl 静态 binary（cargo install 从源码编会因
+        # LLVM/系统依赖失败）。musl 静态 binary 无动态库依赖，直接解包到 PATH 即可，
+        # 不需要 user namespace（GitHub runner 禁 unshare）。
         run: |
           curl -sL https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
             -o /tmp/bpf-linker.tar.zst
-          sudo unshare -U -r sh -c "mkdir -p /root/.local/bin && tar --zstd -xf /tmp/bpf-linker.tar.zst -C /root/.local/bin && chmod +x /root/.local/bin/bpf-linker"
-          echo '/root/.local/bin' >> ~/.bashrc
-          export PATH="/root/.local/bin:$PATH"
-          ln -sf /root/.local/bin/bpf-linker /usr/local/bin/bpf-linker
+          # 解包到 ~/.local/bin（zstd 压缩，用 tar --zstd 或 zstd -d）
+          if command -v zstd >/dev/null 2>&1; then
+            zstd -d -f -q /tmp/bpf-linker.tar.zst -o /tmp/bpf-linker.tar
+          else
+            sudo apt-get install -y zstd || true
+            zstd -d -f -q /tmp/bpf-linker.tar.zst -o /tmp/bpf-linker.tar
+          fi
+          mkdir -p ~/.local/bin
+          tar -xf /tmp/bpf-linker.tar -C ~/.local/bin
+          chmod +x ~/.local/bin/bpf-linker
+          # 建软链进 /usr/local/bin，后续所有 step 的 PATH 直接能用
+          sudo ln -sf ~/.local/bin/bpf-linker /usr/local/bin/bpf-linker
           bpf-linker --version
 
       - name: Install cross toolchain (aarch64)
@@ -78,7 +87,9 @@ jobs:
   # macOS：只做 aarch64（macos-14 是 Apple Silicon），x86 Mac 产物没人用，省一个排队 slot。
   mac:
     name: macOS aarch64
-    runs-on: macos-14
+    # macos-14 的 us-default 池对部分账号报 "configuration not supported"，
+    # 用 macos-latest 让 GitHub 自动路由到可用的 Apple Silicon 池。
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
