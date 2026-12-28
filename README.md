@@ -38,12 +38,33 @@ Artifact: target/release/procnet (eBPF embedded, single file, ~7.4MB).
     sudo ./procnet watch          # refresh deltas every 2 seconds (Ctrl-C to quit)
     ./procnet iface [secs]       # per-interface traffic (reads /proc/net/dev, no root)
     ./procnet asn <ip>...        # one-shot IP→ASN lookup (no root)
+    ./procnet whois <ip>...      # deep per-IP lookup via the source fallback chain
+    ./procnet config set <src> <key>   # store an API key for ipinfo/iplocate/ipip/ipfo
+    ./procnet config list|rm <src>|test <src>
+    sudo ./procnet log [interval] [duration]  # sample eBPF deltas into SQLite
+    ./procnet query [--pid N] [--last SECS] [--by peer|total] [--top N]
 
 Output columns match the C version: PID COMM DST TX RX ASN/owner.
 
-## ASN lookup design
+## ASN / IP intelligence design
 
-- Private/reserved addresses are filtered locally and never sent to the API (10/8, 172.16/12, 192.168/16, 100.64/10, 169.254/16, 198.18/16, 127/8, 0/8, 224/4; IPv6: ::/::1, fc00::/7, fe80::/10, ff00::/8)
+All IP lookups go through a multi-source fallback chain (core/ipintel.rs),
+always checking the local SQLite cache first:
+
+    1. SQLite asn_cache (TTL 7d) — hit → use it (stale hits used with a marker)
+    2. Batch: ip-api.com/batch (free, main workhorse, ≤100 IPs/call)
+    3. Single-IP fallbacks, ordered by key availability (procnet config):
+       iplocate (key → batch; keyless → single), ipinfo (token → full fields),
+       RIPEstat network-info (IPv6/stable), ipip (token, CN precision),
+       ipfo (key, full WHOIS), ip138 (keyless, CN)
+
+- Keys are managed with "procnet config set <source> <key>" and stored in the
+  platform config dir (Linux ~/.config/procnet/config.toml, macOS
+  ~/Library/Application Support/procnet/config.toml, mode 600);
+  "config list" shows masked values only.
+- Private/reserved addresses are filtered locally and never sent to any API
+  (10/8, 172.16/12, 192.168/16, 100.64/10, 169.254/16, 198.18/16, 127/8, 0/8,
+  224/4; IPv6: ::/::1, fc00::/7, fe80::/10, ff00::/8)
 - Results are cached in ~/.cache/procnet/asn-cache.json, TTL 7 days; no re-query before expiry
 - ip-api.com free tier: 45 req/min, ≤100 IPs per batch; batches are spaced 1.4s apart
 - On API failure or timeout (20s watchdog hard limit), fall back to the stale cache; if that is missing too, show "-"

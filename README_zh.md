@@ -38,12 +38,29 @@
     sudo ./procnet watch         # 每 2 秒增量刷新（Ctrl-C 退出）
     ./procnet iface [秒]         # 按网卡流量（读 /proc/net/dev，无需 root）
     ./procnet asn <ip>...        # 单次 IP→ASN 查询（无需 root）
+    ./procnet whois <ip>...      # 单 IP 深查（走多源降级链）
+    ./procnet config set <源> <key>   # 保存 ipinfo/iplocate/ipip/ipfo 的 API key
+    ./procnet config list|rm <源>|test <源>
+    sudo ./procnet log [间隔秒] [持续秒]  # 周期采集 eBPF 增量落 SQLite（之后查询无需 root）
+    ./procnet query [--pid N] [--last N] [--by peer|total] [--top N]
 
 输出列与 C 版一致：PID COMM DST TX RX ASN/归属。
 
-## ASN 查询设计
+## ASN / IP 信息查询设计
 
-- 私网/保留地址本地过滤，绝不发给 API（含 10/8、172.16/12、192.168/16、100.64/10、169.254/16、198.18/16、127/8、0/8、224/4，及 IPv6 ::/::1/fc00::/7/fe80::/10/ff00::/8）
+所有 IP 查询走多源降级链（core/ipintel.rs），永远先查本地 SQLite 缓存：
+
+    ① SQLite asn_cache（TTL 7 天）——命中直接用（过期也先用 + 标记）
+    ② 批量：ip-api.com/batch（免费主力，≤100 IP/批）
+    ③ 单查兜底，按 key 可用性排序（procnet config 配置）：
+       iplocate（有 key 开批量；免 key 单查全字段）、ipinfo（token 全字段）、
+       RIPEstat（IPv6/稳定）、ipip（token，国内高精度）、IPfo（key，WHOIS 全量）、
+       ip138（免 key，国内兜底）
+
+- key 用 procnet config set <源> <key> 管理，存到平台配置目录
+  （Linux ~/.config/procnet/config.toml，macOS ~/Library/Application Support/procnet/，权限 600）；
+  config list 只显示脱敏值
+- 私网/保留地址本地过滤，绝不发给任何 API（含 10/8、172.16/12、192.168/16、100.64/10、169.254/16、198.18/16、127/8、0/8、224/4，及 IPv6 ::/::1/fc00::/7/fe80::/10/ff00::/8）
 - 结果缓存 ~/.cache/procnet/asn-cache.json，TTL 7 天，过期前不重复查
 - ip-api.com 免费档：45 请求/分钟、单批 ≤100 IP；多批时批间 sleep 1.4s
 - API 失败或超时（20s 看门狗硬限时）回退过期缓存，再没有显示 "-"
