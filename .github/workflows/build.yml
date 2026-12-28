@@ -60,7 +60,11 @@ jobs:
         if: matrix.arch == 'aarch64'
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          # gcc + binutils 交叉；libc6-dev-arm64-cross 提供 aarch64 glibc 头/crt，
+          # C 依赖（libsqlite3-sys bundled 的 sqlite3.c、aws-lc-sys）需要它才能交叉编译。
+          sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross
+          # cc-rs 按 target 自动探测 aarch64-linux-gnu-gcc，无需额外 env。
+          aarch64-linux-gnu-gcc --version | head -1
 
       - name: Add host target
         run: rustup target add ${{ matrix.target }}
