@@ -28,12 +28,14 @@ jobs:
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install nightly (rust-src for bpfel build-std)
+      - name: Install nightly (rust-src + bpf-linker)
         # bpfel-unknown-none 自 2026 nightly 起无预构建 target，
-        # 靠 ebpf/.cargo/config.toml 的 [unstable] build-std=["core"] + rust-src 从源码构建。
+        # 靠 ebpf/.cargo/config.toml 的 [unstable] build-std=["core"] + rust-src 从源码构建；
+        # eBPF 链接需要 bpf-linker（cargo 装的，CI 上没有，必须显式装）。
         run: |
           rustup toolchain install nightly --profile minimal
           rustup +nightly component add rust-src
+          cargo install bpf-linker
 
       - name: Install cross toolchain (aarch64)
         if: matrix.arch == 'aarch64'
