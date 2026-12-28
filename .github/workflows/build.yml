@@ -126,7 +126,9 @@ jobs:
   release:
     name: Release
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [linux, mac]
+    # 只等 linux：mac 公开 runner 排队常超时，不能拖死可下载的 release。
+    # mac 产物由 mac-release job 附到同一 tag。
+    needs: [linux]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -149,4 +151,30 @@ jobs:
           generate_release_notes: true
 
           # 同名 tag 已存在（重跑）时覆盖更新，避免 409
+          overwrite: true
+
+  # mac 产物单独附到同一 release tag（mac runner 出得来就附，出不来不拖死 linux release）
+  mac-release:
+    name: Mac Release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.mac.result == 'success'
+    needs: [mac, release]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: procnet-mac-x86_64
+          path: dist
+
+      - name: Collect
+        run: |
+          mkdir -p out
+          find dist -name '*.tar.gz' -exec cp {} out/ \;
+          ls -la out/
+
+      - name: Attach to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          draft: false
+          files: out/*.tar.gz
           overwrite: true
