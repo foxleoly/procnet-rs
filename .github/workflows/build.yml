@@ -1,0 +1,109 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # Linux procnet (eBPF kernel side + userspace CLI)
+  linux:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable + nightly (for eBPF)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Install nightly with bpfel target + rust-src
+        run: |
+          rustup toolchain install nightly --profile minimal
+          rustup target add bpfel-unknown-none --toolchain nightly
+          rustup component add rust-src --toolchain nightly
+
+      - name: Build eBPF object (nightly, per rust-toolchain.toml)
+        working-directory: ebpf
+        run: cargo +nightly build --release
+
+      - name: Build CLI (stable, embeds the eBPF object)
+        run: cargo +stable build --release -p procnet
+
+      - name: Package
+        run: |
+          mkdir -p dist/procnet-linux-${{ matrix.arch }}
+          cp target/release/procnet dist/procnet-linux-${{ matrix.arch }}/
+          cd dist/procnet-linux-${{ matrix.arch }}
+          tar czf ../../procnet-linux-${{ matrix.arch }}.tar.gz procnet
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: procnet-linux-${{ matrix.arch }}
+          path: procnet-linux-${{ matrix.arch }}.tar.gz
+
+  # macOS procnet-mac (nettop backend, no eBPF, stable is enough)
+  mac:
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'macos-14' || 'macos-13' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        run: cargo build --release -p procnet-mac
+
+      - name: Package
+        run: |
+          mkdir -p dist/procnet-mac-${{ matrix.arch }}
+          cp target/release/procnet-mac dist/procnet-mac-${{ matrix.arch }}/
+          cd dist/procnet-mac-${{ matrix.arch }}
+          tar czf ../../procnet-mac-${{ matrix.arch }}.tar.gz procnet-mac
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: procnet-mac-${{ matrix.arch }}
+          path: procnet-mac-${{ matrix.arch }}.tar.gz
+
+  # Aggregate the 4 artifacts -> attach to release tag
+  release:
+    name: Release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [linux, mac]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Collect
+        run: |
+          mkdir -p out
+          find dist -name '*.tar.gz' -exec cp {} out/ \\;
+          ls -la out/
+
+      - name: Create/Update Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: "procnet-rs build #${{ github.run_number }}"
+          draft: false
+          files: out/*.tar.gz
+          generate_release_notes: true
