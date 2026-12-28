@@ -40,26 +40,36 @@ pub fn resolve_with_source(
         }
     };
     let mut need: Vec<String> = Vec::new();
-    if let Some(conn) = &conn_opt {
-        let cached = db::get_asn(conn, ips).unwrap_or_default();
-        for (ip, hit, source, _fetched, stale) in cached {
-            match hit {
-                Some(info) => {
-                    out.insert(ip.clone(), Some(info.clone()));
-                    src.insert(
-                        ip,
-                        if stale {
-                            "local(stale)".to_string()
-                        } else {
-                            format!("local({source})")
-                        },
-                    );
+    match &conn_opt {
+        Some(conn) => {
+            match db::get_asn(conn, ips) {
+                Ok(cached) => {
+                    for (ip, hit, source, _fetched, stale) in cached {
+                        match hit {
+                            // 未命中 → 在线查
+                            None => need.push(ip),
+                            // 命中但未过期 → 直接用
+                            Some(info) if !stale => {
+                                out.insert(ip.clone(), Some(info.clone()));
+                                src.insert(ip, format!("local({source})"));
+                            }
+                            // 命中但过期 → 先用旧值 + 标 stale，同时进 need 在线刷新
+                            Some(info) => {
+                                out.insert(ip.clone(), Some(info.clone()));
+                                src.insert(ip.clone(), "local(stale)".to_string());
+                                need.push(ip);
+                            }
+                        }
+                    }
                 }
-                None => need.push(ip),
+                Err(e) => {
+                    // 缓存读取失败不能掐掉整条 fallback 链：全部走在线
+                    eprintln!("[ipintel] 读缓存失败（{e}），全部走在线源");
+                    need = ips.to_vec();
+                }
             }
         }
-    } else {
-        need = ips.to_vec();
+        None => need = ips.to_vec(),
     }
 
     // ②③ 在线源补齐
@@ -68,7 +78,7 @@ pub fn resolve_with_source(
         online_only(&need, &mut out, &mut src, &cfg);
     }
 
-    // 写回库（仅在线源新解析成功的）
+    // 写回库（仅在线源新解析成功的；同时刷新掉 stale 标记）
     if let Some(conn) = &mut conn_opt {
         for (ip, info) in &out {
             if let Some(info) = info {
@@ -81,7 +91,14 @@ pub fn resolve_with_source(
                     .filter(|c| *c != ' ')
                     .collect();
                 if clean.starts_with("local") {
-                    continue; // 本地命中不重复写
+                    // 本地（含 stale）命中：stale 的已被在线刷新过（在线结果在 out 里覆盖），
+                    // 未过期则不重复写；stale 且在线没覆盖到的仍保留旧值
+                    if !need.contains(ip) || clean.starts_with("local(") && clean != "local(stale)" {
+                        continue;
+                    }
+                } else {
+                    // 在线源解析成功 → 更新缓存 + 清掉 stale 标记
+                    src.insert(ip.clone(), clean.clone());
                 }
                 let _ = db::put_asn(conn, ip, info, &clean);
             }
@@ -145,7 +162,7 @@ fn has_key_local(cfg: &Config, s: &str) -> bool {
 
 fn single_query(agent: &ureq::Agent, cfg: &Config, source: &str, ip: &str) -> Option<AsnInfo> {
     match source {
-        "iplocate" => single_iplocate(agent, ip),
+        "iplocate" => single_iplocate(agent, cfg, ip),
         "ipinfo" => single_ipinfo(agent, cfg, ip),
         "ripe" => single_ripe(agent, ip),
         "ipip" => single_ipip(agent, cfg, ip),
@@ -232,7 +249,7 @@ fn api_batch_watchdog(agent: &ureq::Agent, ips: &[String]) -> Result<Vec<IpApiRo
 }
 
 fn api_batch(agent: &ureq::Agent, ips: &[String]) -> Result<Vec<IpApiRow>> {
-    let url = "http://ip-api.com/batch?fields=query,as,org,countryCode";
+    let url = "http://ip-api.com/batch?fields=query,as,org,countryCode,status";
     let body = serde_json::to_vec(ips)?;
     let mut resp = agent
         .post(url)
@@ -242,7 +259,9 @@ fn api_batch(agent: &ureq::Agent, ips: &[String]) -> Result<Vec<IpApiRow>> {
     let resp_list: Vec<IpApiResp> = serde_json::from_str(&text)?;
     Ok(resp_list
         .into_iter()
-        .filter(|r| r.status == "success")
+        // 只信真正带归属字段的响应：status 成功且 as 非空。
+        // 失败/回显（status=fail 或无 as）不进结果，留待 fallback 源覆盖。
+        .filter(|r| r.status == "success" && !r.as_field.as_deref().unwrap_or("").is_empty())
         .map(|r| IpApiRow {
             ip: r.query.unwrap_or_default(),
             as_raw: r.as_field.unwrap_or_default(),
@@ -346,8 +365,12 @@ fn parse_iplocate_value(v: &serde_json::Value) -> Option<AsnInfo> {
     })
 }
 
-fn single_iplocate(agent: &ureq::Agent, ip: &str) -> Option<AsnInfo> {
-    let url = format!("https://iplocate.io/api/lookup/{ip}");
+fn single_iplocate(agent: &ureq::Agent, cfg: &Config, ip: &str) -> Option<AsnInfo> {
+    // 配了 key 就带上（iplocate 文档：每个请求都鉴权；免 key 也能拿基础字段）
+    let url = match config::key_of(cfg, "iplocate") {
+        Some(k) => format!("https://iplocate.io/api/lookup/{ip}?apikey={k}"),
+        None => format!("https://iplocate.io/api/lookup/{ip}"),
+    };
     let text = fetch(agent, &url, None)?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     parse_iplocate_value(&v)
@@ -407,7 +430,15 @@ fn single_ripe(agent: &ureq::Agent, ip: &str) -> Option<AsnInfo> {
     if asns.is_empty() {
         return None;
     }
-    let first = asns[0].get("as").and_then(|a| a.as_str()).unwrap_or("");
+    // RIPEstat 的 asns 可能是对象列表（{"as": "15169", "origin": ...}），
+    // 也可能是标量字符串列表（["15169"]）——两种都要兼容。
+    let first = match &asns[0] {
+        serde_json::Value::String(s) => s.as_str().to_string(),
+        serde_json::Value::Object(o) => {
+            o.get("as").and_then(|a| a.as_str()).unwrap_or("").to_string()
+        }
+        _ => String::new(),
+    };
     if first.is_empty() {
         return None;
     }

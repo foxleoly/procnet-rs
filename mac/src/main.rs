@@ -157,14 +157,37 @@ fn run_asn(ips: &[String]) -> Result<()> {
 }
 
 fn run_whois(ips: &[String]) -> Result<()> {
-    let (m, src_map) = procnet_core::ipintel::resolve_with_source(ips);
+    use procnet_core::fmt::is_private;
+    let mut local: Vec<(String, String)> = Vec::new();
+    let mut public: Vec<String> = Vec::new();
     for ip in ips {
+        let t = ip.trim().to_lowercase();
+        if t.is_empty() || t == "0.0.0.0" || t == "::" {
+            local.push((ip.clone(), "未连接".into()));
+            continue;
+        }
+        let norm = if let Some(v4) = t.strip_prefix("::ffff:") {
+            if !v4.contains(':') { v4.to_string() } else { t.clone() }
+        } else {
+            t.clone()
+        };
+        if is_private(&norm) {
+            local.push((ip.clone(), "内网/保留".into()));
+            continue;
+        }
+        public.push(norm);
+    }
+    let (m, src_map) = procnet_core::ipintel::resolve_with_source(&public);
+    for ip in &public {
         let cell = match m.get(ip) {
             Some(Some(info)) => info.display(),
             _ => "-".to_string(),
         };
         let s = src_map.get(ip).map(|s| s.as_str()).unwrap_or("-");
         println!("{:<20} {:<36}  [来源: {s}]", ip, cell);
+    }
+    for (ip, cell) in &local {
+        println!("{:<20} {:<36}  [本地: {}]", ip, cell, cell);
     }
     Ok(())
 }

@@ -1,8 +1,8 @@
-//! 格式化与私网过滤（对齐 C 版 procnet.c 的输出语义）。
+//! 格式化与私网过滤。
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-/// 字节数：<1000 显示整数 B，否则一位小数 + 单位（C 版 fmt_bytes）
+/// 字节数：<1000 显示整数 B，否则一位小数 + 单位
 pub fn fmt_bytes(v: u64) -> String {
     const U: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
     if v < 1000 {
@@ -47,7 +47,7 @@ pub fn dst_ip(family: u32, daddr: &[u8; 16]) -> Option<String> {
     }
 }
 
-/// 私网/保留地址判断（C 版 priv_v4/priv_v6 语义 + ::1）
+/// 私网/保留地址判断（含 ::1）
 pub fn is_private(ip: &str) -> bool {
     if let Ok(v4) = ip.parse::<Ipv4Addr>() {
         return priv_v4(v4.octets());

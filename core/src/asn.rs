@@ -12,7 +12,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const TTL_SECS: u64 = 7 * 26 * 3600 / 4; // 7 天
+const TTL_SECS: u64 = 7 * 24 * 3600; // 7 天
 const MAX_BATCH: usize = 100;
 const API_URL: &str =
     "http://ip-api.com/batch?fields=query,as,org,countryCode,status,message";
@@ -29,7 +29,7 @@ pub struct AsnInfo {
 }
 
 impl AsnInfo {
-    /// 表格显示："AS13335 Cloudflare, Inc. US"（org 截断 26 字符，对齐 C 版 %.26s）
+    /// 表格显示："AS13335 Cloudflare, Inc. US"（org 截断 26 字符）
     pub fn display(&self) -> String {
         let org: String = self.org.chars().take(26).collect();
         format!("{} {} {}", self.asn, org, self.cc).trim().to_string()

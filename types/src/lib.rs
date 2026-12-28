@@ -1,7 +1,7 @@
 #![no_std]
 
-//! 内核侧与用户态共享的类型定义（镜像 C 版 common.h）。
-//! 布局必须与 C 版完全一致：BPF map 的 key/value 按字节比较与拷贝。
+//! 内核侧与用户态共享的类型定义。
+//! BPF map 的 key/value 按字节比较与拷贝，布局必须保持字节级稳定。
 
 pub const COMM_LEN: usize = 16;
 pub const AF_INET: u16 = 2;
@@ -22,7 +22,7 @@ impl ProcVal {
 }
 
 /// 每(进程, 对端)聚合。daddr 统一 16 字节：IPv4 存前 4 字节（网络序），IPv6 占满。
-/// 显式 _tail 补齐到 40 字节，与 C 的 sizeof(struct peer_key) 一致。
+/// 显式 _tail 补齐到 40 字节。
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PeerKey {

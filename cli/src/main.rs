@@ -1,4 +1,4 @@
-//! procnet — 按进程 × 目的IP 的网络流量记账（Rust/aya 版，镜像 C 版语义）。
+//! procnet — 按进程 × 目的IP 的网络流量记账（Rust/aya 实现）。
 //!
 //! 模式：
 //!   procnet [snap] [秒]    每进程累计统计（默认 5 秒）
@@ -18,7 +18,7 @@ use procnet_types::{PeerKey, PeerVal, ProcVal};
 const EBPF: &[u8] = include_bytes!("../../ebpf/target/bpfel-unknown-none/release/procnet-ebpf");
 
 /// (程序名, 内核函数名)：kretprobe 与对应 kprobe 挂同一函数
-const PROBES: [(&str, &str); 9] = [
+const PROBES: [(&str, &str); 14] = [
     ("k_tcp_sendmsg", "tcp_sendmsg"),
     ("r_tcp_sendmsg", "tcp_sendmsg"),
     ("k_tcp_recvmsg", "tcp_recvmsg"),
@@ -27,7 +27,13 @@ const PROBES: [(&str, &str); 9] = [
     ("r_udp_sendmsg", "udp_sendmsg"),
     ("k_udp_recvmsg", "udp_recvmsg"),
     ("r_udp_recvmsg", "udp_recvmsg"),
+    // 原生 IPv6 UDP（net/ipv6/udp.c），IPv4 udp_* 抓不到 v6 流量
+    ("k_udpv6_sendmsg", "udpv6_sendmsg"),
+    ("r_udpv6_sendmsg", "udpv6_sendmsg"),
+    ("k_udpv6_recvmsg", "udpv6_recvmsg"),
+    ("r_udpv6_recvmsg", "udpv6_recvmsg"),
     ("k_tcp_connect", "tcp_connect"),
+    ("k_udpv6_connect", "udpv6_connect"),
 ];
 
 fn main() -> Result<()> {
@@ -104,21 +110,23 @@ fn main() -> Result<()> {
                 match a[i].as_str() {
                     "--pid" => {
                         pid = a.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0);
-                        i += 2;
+                        i += if a.get(i + 1).is_some() { 2 } else { 1 };
                     }
                     "--last" => {
                         last = a.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(3600);
-                        i += 2;
+                        i += if a.get(i + 1).is_some() { 2 } else { 1 };
                     }
                     "--by" => {
                         if let Some(v) = a.get(i + 1) {
                             by_peer = v == "peer";
                             i += 2;
+                        } else {
+                            i += 1; // 孤立的 --by 不吞值，也不死循环
                         }
                     }
                     "--top" => {
                         top = a.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(15);
-                        i += 2;
+                        i += if a.get(i + 1).is_some() { 2 } else { 1 };
                     }
                     _ => i += 1,
                 }
@@ -257,12 +265,12 @@ fn run_peers(secs: usize) -> Result<()> {
             }
         }
     }
-    let asn_map: HashMap<String, Option<AsnInfo>> = procnet_core::asn::resolve_batch(&ips);
+    let (asn_map, _src_map) = procnet_core::ipintel::resolve_with_source(&ips);
 
     print_peers_table(&peers, &comm_by_pid, &asn_map);
     if !ips.is_empty() {
         println!();
-        println!("# IP 归属数据: ip-api.com（私网地址不查询）");
+        println!("# IP 归属: 本地缓存 → ip-api.com → 兜底源（私网地址不查询）");
     }
     Ok(())
 }
@@ -455,14 +463,37 @@ fn run_asn(ips: &[String]) -> Result<()> {
 
 /// whois 深查：逐个 IP 走全源链
 fn run_whois(ips: &[String]) -> Result<()> {
-    let (m, src_map) = procnet_core::ipintel::resolve_with_source(ips);
+    // 私网/保留/空地址本地过滤，绝不外发（与 asn 模式一致）
+    let mut local: Vec<(String, String)> = Vec::new();
+    let mut public: Vec<String> = Vec::new();
     for ip in ips {
+        let t = ip.trim().to_lowercase();
+        if t.is_empty() || t == "0.0.0.0" || t == "::" {
+            local.push((ip.clone(), "未连接".into()));
+            continue;
+        }
+        let norm = if let Some(v4) = t.strip_prefix("::ffff:") {
+            if !v4.contains(':') { v4.to_string() } else { t.clone() }
+        } else {
+            t.clone()
+        };
+        if procnet_core::fmt::is_private(&norm) {
+            local.push((ip.clone(), "内网/保留".into()));
+            continue;
+        }
+        public.push(norm);
+    }
+    let (m, src_map) = procnet_core::ipintel::resolve_with_source(&public);
+    for ip in &public {
         let cell = match m.get(ip) {
             Some(Some(info)) => info.display(),
             _ => "-".to_string(),
         };
         let s = src_map.get(ip).map(|s| s.as_str()).unwrap_or("-");
         println!("{:<20} {:<36}  [来源: {s}]", ip, cell);
+    }
+    for (ip, cell) in &local {
+        println!("{:<20} {:<36}  [本地: {}]", ip, cell, cell);
     }
     Ok(())
 }
@@ -478,9 +509,15 @@ fn test_source(source: &str) -> Result<()> {
     }
     let ip = "8.8.8.8".to_string();
     let (m, s) = procnet_core::ipintel::resolve_with_source(std::slice::from_ref(&ip));
+    let from = s.get(&ip).cloned().unwrap_or_default();
     match m.get(&ip) {
         Some(Some(info)) => {
-            println!("{source} OK → {} （来源: {}）", info.display(), s.get(&ip).unwrap_or(&"-".into()))
+            // 只有结果确实来自被测试源才报 OK；被其他源先命中不算数
+            if from.starts_with(source) {
+                println!("{source} OK → {} （来源: {from}）", info.display());
+            } else {
+                bail!("{source} 未实际响应——结果被更早的源命中（{from}）。该源可能 key 无效或不可达");
+            }
         }
         _ => bail!("{source} 查询 8.8.8.8 失败——检查 key 是否有效或网络可达"),
     }

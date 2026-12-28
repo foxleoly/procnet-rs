@@ -1,9 +1,9 @@
 #![no_std]
 #![no_main]
 
-//! procnet 内核侧探针（Rust/aya-ebpf 版，镜像 procnet.bpf.c 的语义）。
+//! procnet 内核侧探针（Rust/aya-ebpf 实现）。
 //!
-//! stash 模式（与 C 版相同的踩坑结论）：kretprobe 里输入参数寄存器已被函数
+//! stash 模式：kretprobe 里输入参数寄存器已被函数
 //! 执行过程破坏，读不到入参；但返回值有效。所以 kprobe（入口）把 sock 指针按
 //! pid_tgid 存进 SK_STASH，kretprobe 里按 current pid_tgid 取回再记账。
 //! 低 32 位是 tid（线程级唯一），同一线程的 send/recv 嵌套调用不会串。
@@ -66,7 +66,7 @@ unsafe fn read_bytes(sk: u64, off: u64, dst: &mut [u8]) {
     let _ = bpf_probe_read_kernel_buf((sk + off) as *const u8, dst);
 }
 
-/// 记一次字节收发：rx=false 发送 / true 接收（镜像 C 版 account()）
+/// 记一次字节收发：rx=false 发送 / true 接收
 #[inline(always)]
 fn account(bytes: u64, rx: bool, sk: Option<u64>) {
     // 按进程（tgid）聚合，避免同进程多线程产生重复行。
@@ -194,11 +194,67 @@ fn r_udp_recvmsg(ctx: RetProbeContext) -> u32 {
     0
 }
 
+// ---- UDPv6 sendmsg / recvmsg：原生 IPv6 UDP 走 udpv6_* 符号，
+// IPv4 的 udp_sendmsg/recvmsg 抓不到 v6 流量（内核 net/ipv6/udp.c）----
+#[kprobe]
+fn k_udpv6_sendmsg(ctx: ProbeContext) -> u32 {
+    if let Some(sk) = ctx.arg::<u64>(0) {
+        stash_sk(sk);
+    }
+    0
+}
+
+#[kretprobe]
+fn r_udpv6_sendmsg(ctx: RetProbeContext) -> u32 {
+    let ret: i32 = ctx.ret();
+    if ret > 0 {
+        account(ret as u64, false, unstash_sk());
+    }
+    0
+}
+
+#[kprobe]
+fn k_udpv6_recvmsg(ctx: ProbeContext) -> u32 {
+    if let Some(sk) = ctx.arg::<u64>(0) {
+        stash_sk(sk);
+    }
+    0
+}
+
+#[kretprobe]
+fn r_udpv6_recvmsg(ctx: RetProbeContext) -> u32 {
+    let ret: i32 = ctx.ret();
+    if ret > 0 {
+        account(ret as u64, true, unstash_sk());
+    }
+    0
+}
+
 // ---- TCP connect：只数连接数（proc_val.conns）----
 #[kprobe]
 fn k_tcp_connect(ctx: ProbeContext) -> u32 {
     let _ = ctx;
     let pkey = bpf_get_current_pid_tgid() >> 32; // 按进程聚合
+    if PROC_STATS.get_ptr(&pkey).is_none() {
+        let mut nv = ProcVal::ZERO;
+        if let Ok(comm) = bpf_get_current_comm() {
+            nv.comm = comm;
+        }
+        let _ = PROC_STATS.insert(&pkey, &nv, 0);
+    }
+    if let Some(pv) = PROC_STATS.get_ptr_mut(&pkey) {
+        unsafe {
+            (*pv).conns = (*pv).conns.saturating_add(1);
+        }
+    }
+    0
+}
+
+// ---- UDPv6 connect：补 v6 连接计数 ----
+#[kprobe]
+fn k_udpv6_connect(ctx: ProbeContext) -> u32 {
+    let _ = ctx;
+    let pkey = bpf_get_current_pid_tgid() >> 32;
     if PROC_STATS.get_ptr(&pkey).is_none() {
         let mut nv = ProcVal::ZERO;
         if let Ok(comm) = bpf_get_current_comm() {
