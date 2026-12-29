@@ -12,3 +12,4 @@ CI 每次 push main 出一个 release（3 产物：linux x86_64/aarch64 + mac aa
 |---|---|---|---|
 | build-20 | `5e83009` | 2026-12-29 | 首个 self-hosted runner 全绿 run；交叉工具链 step 幂等化（旧 build-N 格式） |
 | build-21 | `5c9f943` | 2026-12-29 | 自动记账（CI 追加）；旧 build-N 格式最后一次 |
+| v0.1.23 | `ead8e98` | 2026-12-29 | 自动记账（CI 追加） |
