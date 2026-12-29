@@ -13,7 +13,13 @@
 //! 配了 token 时数据端点要 `Authorization: Bearer <tok>` 或 `?token=<tok>`；
 //! 没配 token 时只允许监听回环（启动期强制），非回环监听必须先有 token。
 
-use std::{collections::HashMap, io::Read, net::SocketAddr, time::SystemTime};
+use std::{
+    collections::HashMap,
+    io::Read,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -29,6 +35,7 @@ const MAX_SINCE: i64 = 7 * 86_400; // 与 SQLite 保留期一致
 pub fn serve(args: &[String]) -> Result<()> {
     let mut listen: SocketAddr = parse_listen(DEFAULT_LISTEN)?;
     let mut cli_token: Option<String> = None;
+    let mut web_dir: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -48,11 +55,23 @@ pub fn serve(args: &[String]) -> Result<()> {
                 );
                 i += 2;
             }
+            "--web-dir" => {
+                let v = args
+                    .get(i + 1)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("--web-dir 需要一个目录路径（如 web/dist）"))?;
+                let p = PathBuf::from(&v);
+                if !p.is_dir() {
+                    bail!("--web-dir 目录不存在: {v}（先 pnpm build，或填已构建的静态目录）");
+                }
+                web_dir = Some(p.canonicalize()?);
+                i += 2;
+            }
             "-h" | "--help" => {
                 usage_api();
                 return Ok(());
             }
-            other => bail!("未知参数 {other}（serve 选项: --listen ADDR / --token TOK / -h）"),
+            other => bail!("未知参数 {other}（serve 选项: --listen ADDR / --token TOK / --web-dir DIR / -h）"),
         }
     }
 
@@ -84,10 +103,16 @@ pub fn serve(args: &[String]) -> Result<()> {
         }
     );
     println!("端点: /api/health /api/traffic /api/peers /api/asn    Ctrl-C 退出");
+    if let Some(wd) = &web_dir {
+        println!(
+            "Web UI: 服务 {}（/ 下非 /api 路径 → 静态文件/SPA 回退 index.html）",
+            wd.display()
+        );
+    }
     eprintln!("[api] 监听 {listen}，Ctrl-C 退出");
 
     for req in server.incoming_requests() {
-        handle_one(req, token.as_deref());
+        handle_one(req, token.as_deref(), web_dir.as_deref());
     }
     Ok(())
 }
@@ -103,12 +128,23 @@ fn parse_listen(v: &str) -> Result<SocketAddr> {
 
 // ---------- 请求处理 ----------
 
-fn handle_one(req: tiny_http::Request, token: Option<&str>) {
+fn handle_one(req: tiny_http::Request, token: Option<&str>, web_dir: Option<&Path>) {
     let url = req.url().to_string();
     let (path, query) = match url.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (url, String::new()),
     };
+
+    // 静态 Web UI（--web-dir）：非 /api 路径走文件服务（SPA 回退 index.html）。
+    // 注意边界：/api-settings 这类页面 URL 不是 API 路径。
+    let is_api = path == "/api" || path.starts_with("/api/");
+    if let Some(wd) = web_dir {
+        if !is_api {
+            let resp = serve_static(wd, &path);
+            let _ = req.respond(resp);
+            return;
+        }
+    }
 
     let out: (StatusCode, Value) = match req.method() {
         Method::Options => (StatusCode(204), json!({ "cors": "GET, OPTIONS" })),
@@ -160,6 +196,70 @@ fn handle_one(req: tiny_http::Request, token: Option<&str>) {
     let _ = req.respond(resp);
 }
 
+/// 静态文件服务：path 是 URL 路径（已去 query）；/ → index.html；
+/// 目录/不存在 → index.html（SPA 路由）；文件 → 原样。canonicalize 防穿越。
+fn serve_static(web_dir: &Path, url_path: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+    use tiny_http::Header;
+    let rel = if url_path == "/" {
+        "index.html"
+    } else {
+        url_path.trim_start_matches('/')
+    };
+    // 防目录穿越（web_dir 在 serve 时已 canonicalize）
+    if rel.split('/').any(|s| s == "..") {
+        return json_resp(
+            StatusCode(400),
+            json!({ "error": "非法路径（.. 穿越）" }),
+        );
+    }
+    // 目标文件：rel 存在且是文件 → 它；否则回退 index.html（SPA）
+    let candidate = web_dir.join(rel);
+    let file = if candidate.is_file() {
+        candidate
+    } else {
+        web_dir.join("index.html")
+    };
+    let content = match std::fs::read(&file) {
+        Ok(c) => c,
+        Err(_) => {
+            return json_resp(StatusCode(404), json!({ "error": format!("静态文件不存在: {url_path}（--web-dir 指向 {web_dir:?}）") }));
+        }
+    };
+    let mime = mime_of(&file);
+    let mut resp = Response::from_data(content).with_status_code(StatusCode(200));
+    resp = resp.with_header(Header::from_bytes(b"Content-Type", mime.as_bytes()).expect("静态 mime 字面量不应失败"));
+    // SPA 资源禁缓存由浏览器默认；给 index.html 一个 no-store，确保拿最新路由
+    if file.file_name().and_then(|n| n.to_str()) == Some("index.html") {
+        resp = resp.with_header(Header::from_bytes(b"Cache-Control", b"no-store").expect("静态头字面量不应失败"));
+    }
+    resp
+}
+
+fn json_resp(status: StatusCode, v: Value) -> Response<std::io::Cursor<Vec<u8>>> {
+    let mut resp = Response::from_string(v.to_string()).with_status_code(status);
+    resp = resp
+        .with_header(Header::from_bytes(b"Content-Type", b"application/json; charset=utf-8").expect("字面量"))
+        .with_header(Header::from_bytes(b"Access-Control-Allow-Origin", b"*").expect("字面量"));
+    resp
+}
+
+fn mime_of(p: &Path) -> &'static str {
+    match p.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "map" => "application/json",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
 /// token 配了 → 必须带对；没配 → 开放（启动期已保证只监听回环）
 fn authorized(headers: &[Header], query: &str, token: Option<&str>) -> bool {
     let want = match token {
@@ -487,9 +587,10 @@ pub fn usage_api() {
     println!("procnet api — 本地 JSON API + token 鉴权");
     println!();
     println!("用法:");
-    println!("  procnet api serve [--listen 127.0.0.1:8787] [--token <tok>]");
+    println!("  procnet api serve [--listen 127.0.0.1:8787] [--token <tok>] [--web-dir <dir>]");
     println!("      启动 API（数据源: log 采集的 SQLite；serve 本身不需 root）");
     println!("      默认仅回环开放；监听非本机地址必须有 token");
+    println!("      --web-dir: 服务已构建的 Web UI（web/dist）到非 /api 路径，含 SPA 回退");
     println!("  procnet api token new     生成 token 存 config.toml（0600）并打印一次");
     println!("  procnet api token show    查看当前 token");
     println!("  procnet api token revoke  删除 token");
