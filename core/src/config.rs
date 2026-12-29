@@ -20,6 +20,9 @@ pub struct Config {
     pub ipip: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ipfo: Option<String>,
+    /// API 服务的访问 token（`procnet api token new` 生成，只存本机，0600）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_token: Option<String>,
 }
 
 pub const SOURCES: &[&str] = &["ipinfo", "iplocate", "ipip", "ipfo"];
@@ -91,6 +94,25 @@ pub fn mask(k: &str) -> String {
     } else {
         format!("{head}****")
     }
+}
+
+/// API token 读写（config.toml 权限 600；token 只落本机）
+pub fn set_api_token(tok: &str) -> Result<()> {
+    let mut cfg = load()?;
+    cfg.api_token = Some(tok.to_string());
+    save(&cfg)?;
+    Ok(())
+}
+
+pub fn api_token() -> Result<Option<String>> {
+    Ok(load()?.api_token)
+}
+
+pub fn clear_api_token() -> Result<()> {
+    let mut cfg = load()?;
+    cfg.api_token = None;
+    save(&cfg)?;
+    Ok(())
 }
 
 pub fn describe(cfg: &Config) -> Vec<(String, Option<String>)> {

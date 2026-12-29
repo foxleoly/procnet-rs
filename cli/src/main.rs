@@ -13,6 +13,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use procnet_core::asn::AsnInfo;
 use procnet_core::fmt::{comm_of, dst_ip, fmt_bytes, is_private};
+mod api;
+
 use procnet_types::{PeerKey, PeerVal, ProcVal};
 
 const EBPF: &[u8] = include_bytes!("../../ebpf/target/bpfel-unknown-none/release/procnet-ebpf");
@@ -99,6 +101,18 @@ fn main() -> Result<()> {
             let duration = parse_secs(args.get(2), 0)?;
             run_log(interval, duration)
         }
+        "api" => {
+            let sub = args.get(1).map(|s| s.as_str()).unwrap_or("serve");
+            match sub {
+                "serve" => api::serve(&args[2..]),
+                "token" => api::token_cmd(&args[2..]),
+                "-h" | "--help" | "help" => {
+                    api::usage_api();
+                    Ok(())
+                }
+                other => bail!("api 子命令: serve / token（得到: {other}；api -h 看用法）"),
+            }
+        }
         "query" => {
             let mut last: i64 = 3600;
             let mut pid: u32 = 0;
@@ -167,6 +181,8 @@ fn usage() {
     println!("  procnet config set <源> <key> | rm <源> | list | test <源>");
     println!("  procnet log [间隔秒] [持续秒]   周期采集流量增量落 SQLite（需 root）");
     println!("  procnet query [--pid N] [--last N] [--by peer] [--top N]");
+    println!("  procnet api serve [--listen ADDR] [--token T]   本地 JSON API（数据源 log 采集的 SQLite）");
+    println!("  procnet api token [new|show|revoke]   生成/查看/删除 API token（其他端访问本机数据用）");
 }
 
 fn require_root() -> Result<()> {
