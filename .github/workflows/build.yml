@@ -37,42 +37,39 @@ jobs:
         # 幂等：self-hosted box 已预装 stable 就跳过网络（162 到 rust-lang.org 偶发超时，
         # rustup install 即使已装也要 sync channel metadata）。
         run: |
-          if rustup toolchain list | grep -qx 'stable-x86_64-unknown-linux-gnu'; then
-            echo "stable already installed: $(rustc --version)"
-            exit 0
+          if ! rustup run stable rustc --version; then
+            rustup toolchain install stable --profile minimal
           fi
-          rustup toolchain install stable
 
       - name: Install nightly (rust-src for bpfel build-std)
         # bpfel-unknown-none 自 2026 nightly 起无预构建 target，
         # 靠 ebpf/.cargo/config.toml 的 [unstable] build-std=["core"] + rust-src 从源码构建。
         # 幂等：nightly + rust-src 都在就跳过网络（同上，rustup install 必走网络 sync）。
         run: |
-          if rustup toolchain list | grep -qx 'nightly-x86_64-unknown-linux-gnu' \
-             && rustup +nightly component list --installed 2>/dev/null | grep -qx 'rust-src'; then
-            echo "nightly + rust-src already installed: $(rustup +nightly run rustc --version)"
-            exit 0
+          if ! sysroot=$(rustup run nightly rustc --print sysroot); then
+            rustup toolchain install nightly --profile minimal --component rust-src
+          elif [ ! -f "$sysroot/lib/rustlib/src/rust/library/core/Cargo.toml" ]; then
+            rustup component add --toolchain nightly rust-src
           fi
-          rustup toolchain install nightly --profile minimal
-          rustup +nightly component add rust-src
 
       - name: Install bpf-linker (prebuilt musl binary)
         # aya-rs/bpf-linker 提供预编译 musl 静态 binary（cargo install 从源码编会因
         # LLVM/系统依赖失败）。musl 静态 binary 无动态库依赖，直接解包到 PATH 即可，
         # 不需要 user namespace（GitHub runner 禁 unshare）。
         run: |
-          curl -sL https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
-            -o /tmp/bpf-linker.tar.zst
-          # 已经装了就直接过；否则 zstd 解包 + 装到 ~/.local/bin 并软链进 /usr/local/bin
-          if command -v bpf-linker >/dev/null 2>&1; then
-            echo "bpf-linker already installed: $(bpf-linker --version)"
-          else
-            zstd -d -f -q /tmp/bpf-linker.tar.zst -o /tmp/bpf-linker.tar
-            mkdir -p ~/.local/bin
-            tar -xf /tmp/bpf-linker.tar -C ~/.local/bin
-            chmod +x ~/.local/bin/bpf-linker
-            # 建软链进 /usr/local/bin，后续所有 step 的 PATH 直接能用
-            ln -sf ~/.local/bin/bpf-linker /usr/local/bin/bpf-linker
+          if ! command -v bpf-linker >/dev/null 2>&1; then
+            if [ ! -x "$HOME/.local/bin/bpf-linker" ]; then
+              tmp=$(mktemp -d)
+              trap 'rm -rf "$tmp"' EXIT
+              curl -fSL --retry 3 --retry-all-errors --connect-timeout 10 --max-time 60 \
+                https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
+                -o "$tmp/bpf-linker.tar.zst"
+              zstd -d -q "$tmp/bpf-linker.tar.zst" -o "$tmp/bpf-linker.tar"
+              tar -xf "$tmp/bpf-linker.tar" -C "$tmp"
+              install -D -m 755 "$tmp/bpf-linker" "$HOME/.local/bin/bpf-linker"
+            fi
+            export PATH="$HOME/.local/bin:$PATH"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           fi
           bpf-linker --version
 
