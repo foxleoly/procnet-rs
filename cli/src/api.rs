@@ -561,7 +561,7 @@ pub fn token_cmd(args: &[String]) -> Result<()> {
             }
             None => bail!("尚未生成 token（先: procnet api token new）"),
         },
-        "revoke" => {
+        "revoke" | "delete" => {
             config::clear_api_token()?;
             println!("token 已删除（本机回环开放模式恢复）");
             Ok(())
@@ -570,7 +570,7 @@ pub fn token_cmd(args: &[String]) -> Result<()> {
             usage_api();
             Ok(())
         }
-        other => bail!("token 子命令: new / show / revoke（得到: {other}）"),
+        other => bail!("token 子命令: new / show / delete（revoke 同 delete；得到: {other}）"),
     }
 }
 
@@ -593,7 +593,8 @@ pub fn usage_api() {
     println!("      --web-dir: 服务已构建的 Web UI（web/dist）到非 /api 路径，含 SPA 回退");
     println!("  procnet api token new     生成 token 存 config.toml（0600）并打印一次");
     println!("  procnet api token show    查看当前 token");
-    println!("  procnet api token revoke  删除 token");
+    println!("  procnet api token delete  删除 token（revoke 同义）");
+    println!("  顶层别名: procnet token [new|show|delete]");
     println!();
     println!("端点（GET, JSON；配了 token 时需 Authorization: Bearer <tok> 或 ?token=<tok>）:");
     println!("  /api/health                              服务状态 + 数据新鲜度");

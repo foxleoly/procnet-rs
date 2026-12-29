@@ -113,6 +113,15 @@ fn main() -> Result<()> {
                 other => bail!("api 子命令: serve / token（得到: {other}；api -h 看用法）"),
             }
         }
+        "token" => {
+            // 顶层别名，等价于 `api token`（命令行直接创建/删除 API token）
+            if args.get(1).is_none() {
+                api::usage_api();
+                Ok(())
+            } else {
+                api::token_cmd(&args[1..])
+            }
+        }
         "query" => {
             let mut last: i64 = 3600;
             let mut pid: u32 = 0;
@@ -182,7 +191,8 @@ fn usage() {
     println!("  procnet log [间隔秒] [持续秒]   周期采集流量增量落 SQLite（需 root）");
     println!("  procnet query [--pid N] [--last N] [--by peer] [--top N]");
     println!("  procnet api serve [--listen ADDR] [--token T]   本地 JSON API（数据源 log 采集的 SQLite）");
-    println!("  procnet api token [new|show|revoke]   生成/查看/删除 API token（其他端访问本机数据用）");
+    println!("  procnet api token [new|show|delete]   生成/查看/删除 API token（其他端访问本机数据用）");
+    println!("  procnet token [new|show|delete]   同上（顶层别名，直接创建/删除）");
 }
 
 fn require_root() -> Result<()> {
