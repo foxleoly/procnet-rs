@@ -14,7 +14,9 @@ jobs:
   # x86_64 直编；aarch64 用 gcc 交叉工具链。eBPF 对象是 bpfel 通用格式，编一次共用。
   linux:
     name: Linux ${{ matrix.arch }}
-    runs-on: ubuntu-24.04
+    # self-hosted runner（192.168.145.162 上的 omarchy，labels: self-hosted,Linux,X64）。
+    # 需要 nightly+r rust-src+bpf-linker+交叉 gcc，都已预装在这台 box 上。
+    runs-on: [self-hosted, linux]
     strategy:
       fail-fast: false
       matrix:
