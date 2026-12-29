@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Network, Globe } from 'lucide-react'
 import { procnetApi, type AsnRow, type PeerRow } from '@/lib/procnet-api'
 import { Badge } from '@/components/ui/badge'
@@ -57,7 +57,7 @@ export function PeersView() {
     direction: 'descending',
   })
 
-  const load = () => {
+  const load = useCallback(() => {
     const request = ++latestRequest.current
     const filter = processFilter.trim()
     const isPid = /^\d+$/.test(filter)
@@ -79,9 +79,9 @@ export function PeersView() {
         setError(e)
         setLoading(false)
       })
-  }
+  }, [since, top, processFilter])
 
-  usePolling(load, 10_000, true, [since, top, processFilter])
+  usePolling(load, 10_000, true)
 
   const [lookups, setLookups] = useState(new Map<string, AsnRow>())
   const lookupInProgress = useRef(false)

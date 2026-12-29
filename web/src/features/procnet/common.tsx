@@ -1,6 +1,6 @@
 // procnet 视图公共件：页头（刷新/自动刷新）、错误横幅、窗口选择器。
 
-import { useEffect, useEffectEvent, type ReactNode } from 'react'
+import { useEffect, type ReactNode } from 'react'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import {
   Select,
@@ -130,23 +130,19 @@ export function WindowSelect({
 }
 
 /**
- * 轮询 hook：enabled 时每 ms 毫秒执行一次 fn；deps 变化时立即重取一次
- * 每次执行使用最新提交的回调。
+ * 回调变化时立即重取，enabled 时每 ms 毫秒刷新。
  */
 export function usePolling(
   fn: () => void,
   ms: number,
   enabled: boolean,
-  deps: readonly unknown[] = [],
 ) {
-  const run = useEffectEvent(fn)
   useEffect(() => {
-    run()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, deps)
+    fn()
+  }, [fn])
   useEffect(() => {
     if (!enabled) return
-    const id = setInterval(() => run(), ms)
+    const id = setInterval(fn, ms)
     return () => clearInterval(id)
-  }, [ms, enabled])
+  }, [fn, ms, enabled])
 }

@@ -99,7 +99,10 @@ fn main() -> Result<()> {
         }
         "log" => {
             let interval = parse_secs(args.get(1), 2)?;
-            let duration = parse_secs(args.get(2), 0)?;
+            let duration = match args.get(2).map(String::as_str) {
+                Some("0") => 0,
+                _ => parse_secs(args.get(2), 0)?,
+            };
             run_log(interval, duration)
         }
         "daemon" => {
@@ -548,7 +551,7 @@ fn run_log(interval: usize, duration: usize) -> Result<()> {
     println!(
         "log 模式：每 {interval}s 采集，持续 {duration}s（0=Ctrl-C），写入 SQLite（dirs::config_dir/procnet/procnet.db）"
     );
-    let mut conn = procnet_core::db::open()?;
+    let mut queue = procnet_core::spool::SampleQueue::open()?;
     eprintln!("[log] 数据库: {}", procnet_core::db::db_path().unwrap_or_default().display());
     let mut prev_proc: HashMap<u64, (u64, u64)> = HashMap::new();
     let mut prev_peer: HashMap<(u64, PeerKey), (u64, u64)> = HashMap::new();
@@ -573,12 +576,6 @@ fn run_log(interval: usize, duration: usize) -> Result<()> {
                 v.rx.saturating_sub(p.1),
             ));
         }
-        if let Err(e) = procnet_core::db::insert_traffic(&mut conn, ts, &rows) {
-            eprintln!("[log] 写 traffic 失败: {e}");
-        }
-        // 回读验证
-        let n = procnet_core::db::count_traffic_since(&conn, ts).unwrap_or(0);
-        eprintln!("[log] ts={ts} 回读 traffic 新写入 {n} 行（本次 rows={}）", rows.len());
         let comm_by_pid: HashMap<u64, [u8; 16]> =
             procs.iter().map(|(k, v)| (*k, v.comm)).collect();
         if let Some(capture) = &mut handshakes {
@@ -610,9 +607,7 @@ fn run_log(interval: usize, duration: usize) -> Result<()> {
                     .map(|dest| (dest.host.as_str(), dest.source)),
             });
         }
-        if let Err(e) = procnet_core::db::insert_peer_traffic(&mut conn, ts, &prows) {
-            eprintln!("[log] 写 peer_traffic 失败: {e}");
-        }
+        queue.enqueue(ts, &rows, &prows)?;
         prev_proc.clear();
         for (pid_tgid, v) in &procs {
             prev_proc.insert(*pid_tgid, (v.tx, v.rx));
@@ -622,15 +617,12 @@ fn run_log(interval: usize, duration: usize) -> Result<()> {
             prev_peer.insert((k.pid_tgid, *k), (v.tx, v.rx));
         }
         eprintln!(
-            "[log] ts={ts} 进程 {}/{} 已入库",
+            "[log] ts={ts} 进程 {}/{} 已落盘",
             procs.len(),
             peers.len()
         );
     }
-    // 强制把 WAL 合并进主库（避免进程退出时数据留在 -wal 文件）
-    if let Err(e) = procnet_core::db::checkpoint(&mut conn) {
-        eprintln!("[log] WAL checkpoint 失败: {e}");
-    }
+    queue.finish()?;
     println!("log 结束。查询: procnet query --last 3600");
     Ok(())
 }

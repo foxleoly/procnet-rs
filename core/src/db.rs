@@ -114,6 +114,15 @@ pub fn open() -> Result<Connection> {
     Ok(conn)
 }
 
+/// Sync each committed sample to local storage, including on a WAL database.
+pub(crate) fn open_collector() -> Result<Connection> {
+    let conn = open()?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    #[cfg(target_os = "macos")]
+    conn.pragma_update(None, "fullfsync", true)?;
+    Ok(conn)
+}
+
 /// Open an initialized database for queries without running schema or journal setup.
 pub fn open_read_only() -> Result<Connection> {
     let p = db_path()?;
@@ -184,7 +193,7 @@ fn secure_db_files(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn create_tables(conn: &Connection) -> Result<()> {
+pub(crate) fn create_tables(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS traffic (
@@ -267,41 +276,51 @@ pub fn del_meta(conn: &Connection, key: &str) -> Result<()> {
 
 const KEEP_DAYS: i64 = 7;
 
-/// 写入一窗口的每进程流量增量；顺手清理 7 天前的旧数据
-pub fn insert_traffic(
+pub(crate) const COMMITTED_BATCH: &str = "collector_committed_batch_v1";
+
+pub(crate) fn write_sample<S: AsRef<str>>(
     conn: &mut Connection,
+    id: &str,
     ts: i64,
-    rows: &[(u32, String, u64, u64)],
+    traffic: &[(u32, String, u64, u64)],
+    peers: &[PeerSample<S>],
 ) -> Result<()> {
-    let tx = conn.transaction()?;
-    for (tgid, comm, tx_bytes, rx_bytes) in rows {
-        tx.execute(
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if get_meta(&tx, COMMITTED_BATCH)?.as_deref() == Some(id) {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare_cached(
             "INSERT INTO traffic (ts, tgid, comm, tx_bytes, rx_bytes) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(ts, tgid, comm) DO UPDATE SET tx_bytes = tx_bytes + excluded.tx_bytes, rx_bytes = rx_bytes + excluded.rx_bytes",
-            params![ts, *tgid as i64, comm, *tx_bytes as i64, *rx_bytes as i64],
-        )?;
+    )?;
+    for (tgid, comm, tx_bytes, rx_bytes) in traffic {
+        stmt.execute(params![ts, *tgid as i64, comm, *tx_bytes as i64, *rx_bytes as i64])?;
     }
+    drop(stmt);
+    insert_peer_traffic(&tx, ts, peers)?;
     let cutoff = ts - KEEP_DAYS * 86_400;
     tx.execute("DELETE FROM traffic WHERE ts < ?1", params![cutoff])?;
     tx.execute("DELETE FROM peer_traffic WHERE ts < ?1", params![cutoff])?;
     tx.execute("DELETE FROM peer_destination_traffic WHERE ts < ?1", params![cutoff])?;
+    set_meta(&tx, COMMITTED_BATCH, id)?;
     tx.commit()?;
     Ok(())
 }
 
-pub struct PeerSample<'a> {
-    pub protocol: &'a str,
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct PeerSample<S> {
+    pub protocol: S,
     pub pid: u32,
     pub comm: String,
     pub peer: String,
     pub tx: u64,
     pub rx: u64,
-    pub destination: Option<(&'a str, &'a str)>,
+    pub destination: Option<(S, S)>,
 }
 
-/// Keep socket totals and their attributed subset in the same transaction.
-pub fn insert_peer_traffic(conn: &mut Connection, ts: i64, rows: &[PeerSample<'_>]) -> Result<()> {
-    let tx = conn.transaction()?;
+fn insert_peer_traffic<S: AsRef<str>>(
+    tx: &rusqlite::Transaction<'_>, ts: i64, rows: &[PeerSample<S>],
+) -> rusqlite::Result<()> {
     {
         let mut totals = tx.prepare_cached(
             "INSERT INTO peer_traffic (ts, tgid, comm, peer, tx_bytes, rx_bytes) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -316,19 +335,19 @@ pub fn insert_peer_traffic(conn: &mut Connection, ts: i64, rows: &[PeerSample<'_
             let values = (row.pid as i64, row.tx as i64, row.rx as i64);
             // Keep the transport in the stored peer key so legacy rows remain readable.
             let tagged;
-            let peer = if row.protocol.is_empty() {
+            let protocol = row.protocol.as_ref();
+            let peer = if protocol.is_empty() {
                 row.peer.as_str()
             } else {
-                tagged = format!("{}/{}", row.peer, row.protocol);
+                tagged = format!("{}/{protocol}", row.peer);
                 &tagged
             };
             totals.execute(params![ts, values.0, row.comm, peer, values.1, values.2])?;
-            if let Some((host, source)) = row.destination {
-                attributed.execute(params![ts, values.0, row.comm, peer, host, source, values.1, values.2])?;
+            if let Some((host, source)) = &row.destination {
+                attributed.execute(params![ts, values.0, row.comm, peer, host.as_ref(), source.as_ref(), values.1, values.2])?;
             }
         }
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -450,8 +469,28 @@ pub fn query_peers(
 
 #[cfg(test)]
 mod peer_destination_tests {
-    use super::{PeerSample, create_tables, insert_peer_traffic, query_peer_ips, query_peers};
+    use super::{PeerSample, create_tables, write_sample, query_peer_ips, query_peers};
     use rusqlite::Connection;
+
+    #[test]
+    fn sample_is_idempotent_and_rolls_back_on_failure() {
+        let mut writer = Connection::open_in_memory().unwrap();
+        create_tables(&writer).unwrap();
+        let traffic = [(1, "client".into(), 10, 2)];
+        let peer = PeerSample {
+            pid: 1, comm: "client".into(), peer: "1.1.1.1:443".into(),
+            protocol: "TCP", tx: 10, rx: 2, destination: Some(("example.com", "tls_sni")),
+        };
+        for _ in 0..2 {
+            write_sample(&mut writer, "same", 100, &traffic, std::slice::from_ref(&peer)).unwrap();
+        }
+
+        writer.execute_batch("CREATE TRIGGER fail_destination BEFORE INSERT ON peer_destination_traffic
+            BEGIN SELECT RAISE(ABORT, 'test failure'); END;").unwrap();
+        assert!(write_sample(&mut writer, "failed", 101, &traffic, &[peer]).is_err());
+        assert_eq!(super::query_process(&writer, 100, 1).unwrap()[0].2, 10);
+        assert_eq!(query_peers(&writer, 100, 1, 10, "", "").unwrap()[0].tx, 10);
+    }
 
     #[test]
     fn peer_ip_totals_merge_ports_processes_and_address_formats() {
@@ -468,8 +507,8 @@ mod peer_destination_tests {
         let rows: Vec<_> = samples.into_iter().map(|(pid, peer, tx, destination)| PeerSample {
             pid, comm: pid.to_string(), peer: peer.into(), protocol: if pid == 2 { "UDP" } else { "TCP" }, tx, rx: 1, destination,
         }).collect();
-        insert_peer_traffic(&mut conn, 100, &rows).unwrap();
-        insert_peer_traffic(&mut conn, 99, &rows).unwrap();
+        write_sample(&mut conn, "a", 100, &[], &rows).unwrap();
+        write_sample(&mut conn, "b", 99, &[], &rows).unwrap();
         assert_eq!(query_peer_ips(&conn, 100).unwrap(), [("1.1.1.1".parse().unwrap(), 15), ("2001:db8::1".parse().unwrap(), 15)]);
         assert!(query_peer_ips(&conn, 101).unwrap().is_empty());
         let peers = query_peers(&conn, 100, 0, 20, "", "").unwrap();
@@ -495,8 +534,8 @@ mod peer_destination_tests {
             rx: 1,
             destination: Some((host, "http_connect")),
         };
-        insert_peer_traffic(&mut conn, 101, &[sample("one.example", 10), sample("two.example", 20)]).unwrap();
-        insert_peer_traffic(&mut conn, 101, &[sample("one.example", 7)]).unwrap();
+        write_sample(&mut conn, "a", 101, &[], &[sample("one.example", 10), sample("two.example", 20)]).unwrap();
+        write_sample(&mut conn, "b", 101, &[], &[sample("one.example", 7)]).unwrap();
         let rows = query_peers(&conn, 100, 0, 10, "", "").unwrap();
         let totals: Vec<_> = rows.iter().map(|row| (row.host.as_deref(), row.tx, row.rx)).collect();
         assert_eq!(totals, [(Some("two.example"), 20, 1), (Some("one.example"), 17, 2), (None, 4, 9)]);
@@ -514,12 +553,6 @@ mod peer_destination_tests {
         assert_eq!(complete.len(), 3);
         assert!(complete.iter().all(|row| row.pid == 42));
     }
-}
-
-/// 强制把 WAL 合并进主库文件（log 退出前调用，确保数据落盘）
-pub fn checkpoint(conn: &mut Connection) -> Result<()> {
-    conn.pragma_update(None, "wal_checkpoint", "TRUNCATE")?;
-    Ok(())
 }
 
 /// 统计 ts>=since 的 traffic 行数（log 回读验证用）

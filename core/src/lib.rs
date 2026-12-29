@@ -9,3 +9,4 @@ pub mod db;
 pub mod fmt;
 pub mod ipintel;
 pub mod query;
+pub mod spool;

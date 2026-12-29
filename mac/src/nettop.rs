@@ -243,8 +243,8 @@ pub fn collect() {
 }
 
 fn collect_samples() -> Result<()> {
-    use procnet_core::db::{self, PeerSample};
-    let mut conn = db::open()?;
+    use procnet_core::{db::PeerSample, spool::SampleQueue};
+    let mut queue = SampleQueue::open()?;
     loop {
         let csv = nettop_csv(&["-L", "2", "-s", "2", "-x", "-n"])?;
         let traffic = snap_delta(&csv)?;
@@ -256,8 +256,7 @@ fn collect_samples() -> Result<()> {
             })
             .collect();
         let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
-        db::insert_traffic(&mut conn, ts, &traffic)?;
-        db::insert_peer_traffic(&mut conn, ts, &peers)?;
+        queue.enqueue(ts, &traffic, &peers)?;
     }
 }
 

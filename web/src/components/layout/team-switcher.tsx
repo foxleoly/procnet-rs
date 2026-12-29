@@ -183,8 +183,7 @@ export function TeamSwitcher() {
               {hosts.length > 0 && <DropdownMenuSeparator />}
               <DropdownMenuItem
                 className='gap-2 p-2'
-                onSelect={(event) => {
-                  event.preventDefault()
+                onSelect={() => {
                   setError(null)
                   setOpen(true)
                 }}

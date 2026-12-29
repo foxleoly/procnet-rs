@@ -1,4 +1,4 @@
-import { Fragment, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   ArrowDownToLine,
@@ -302,7 +302,7 @@ export function TrafficView() {
   })
   const latestRequest = useRef(0)
 
-  const load = () => {
+  const load = useCallback(() => {
     const request = ++latestRequest.current
     setError(null)
     procnetApi
@@ -336,7 +336,7 @@ export function TrafficView() {
         if (request === latestRequest.current) setHealth(result)
       })
       .catch(() => {})
-  }
+  }, [since])
 
   const windowSeconds = Number(since)
   const autoInterval =
@@ -345,7 +345,7 @@ export function TrafficView() {
     refreshMode === 'auto'
       ? autoInterval
       : Number(refreshMode === 'off' ? 0 : refreshMode)
-  usePolling(load, refreshSeconds * 1000, refreshSeconds > 0, [since])
+  usePolling(load, refreshSeconds * 1000, refreshSeconds > 0)
   const { groups, totals, charts } = useMemo(() => summarize(rows), [rows])
   const sortedGroups =
     sort.key === 'total' && sort.direction === 'descending'

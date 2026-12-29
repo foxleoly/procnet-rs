@@ -101,6 +101,8 @@ Install the per-user LaunchAgent without `sudo`:
 
 Linux uses the systemd unit in `deploy/systemd/`. Installation requires `sudo` and preserves the invoking user's database directory through `SUDO_USER`. macOS installs the plist from `deploy/launchd/` as a login LaunchAgent that samples traffic with `nettop`, stores it in SQLite, and serves the token-protected API on TCP 8787. Use **Add host** in the Web GUI with the Mac's address and the output of `procnet-mac token show`. macOS provides process and socket traffic. Domain observations are available from the Linux eBPF collector.
 
+On both platforms, the collector first syncs each sample to a local `procnet.db.pending/` directory. A background thread imports the batches into SQLite and deletes each file after the transaction commits. Pending files survive a collector restart and are replayed without double counting. The queue holds up to 4,096 batches or 128 MiB. If it fills up, the collector keeps the queued files and pauses new sampling until space is available. Collection and replay work offline. The queue shares the database filesystem, so new samples still require writable local storage.
+
 Differences from the Linux version:
 
 - Without root, only the current user's process traffic is visible (nettop limitation); use `sudo` for system-wide data.

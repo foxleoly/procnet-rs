@@ -1,7 +1,6 @@
 [Unit]
 Description=ProcNet eBPF traffic collector
-After=network-online.target
-Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -9,6 +8,9 @@ ExecStart=@BINARY@ log @INTERVAL@ 0
 Environment=SUDO_USER=@USER@
 Restart=on-failure
 RestartSec=5s
+CPUWeight=200
+IOWeight=200
+OOMScoreAdjust=-500
 
 [Install]
 WantedBy=multi-user.target
