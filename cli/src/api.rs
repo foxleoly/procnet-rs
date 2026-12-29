@@ -9,7 +9,7 @@
 //!   /api/peers    窗口内 进程×对端 top N（?since&pid&top&asn=<0|1>，附本地 ASN 缓存）
 //!   /api/asn      IP 归属（?ip=a,b,c；缓存→在线降级链，私网本地过滤不外发）
 //!
-//! 鉴权：`procnet api token new` 生成 token 存 config.toml（0600）。
+//! 鉴权：`procnet api token new` 生成 token 存本地 SQLite db（meta 表）。
 //! 配了 token 时数据端点要 `Authorization: Bearer <tok>` 或 `?token=<tok>`；
 //! 没配 token 时只允许监听回环（启动期强制），非回环监听必须先有 token。
 
@@ -75,7 +75,7 @@ pub fn serve(args: &[String]) -> Result<()> {
         }
     }
 
-    // token 优先级：--token > config.toml
+    // token 优先级：--token > 本地 SQLite db（meta 表）
     let token = match cli_token {
         Some(t) if !t.is_empty() => Some(t),
         Some(_) => bail!("--token 不能为空"),
@@ -546,7 +546,10 @@ pub fn token_cmd(args: &[String]) -> Result<()> {
         "new" => {
             let tok = gen_token()?;
             config::set_api_token(&tok)?;
-            println!("新 token 已写入 {}（权限 0600）:", config::path()?.display());
+            println!(
+                "新 token 已写入本地 SQLite（meta 表）{}:",
+                db::db_path()?.display()
+            );
             println!("{tok}");
             println!();
             println!(
@@ -591,7 +594,7 @@ pub fn usage_api() {
     println!("      启动 API（数据源: log 采集的 SQLite；serve 本身不需 root）");
     println!("      默认仅回环开放；监听非本机地址必须有 token");
     println!("      --web-dir: 服务已构建的 Web UI（web/dist）到非 /api 路径，含 SPA 回退");
-    println!("  procnet api token new     生成 token 存 config.toml（0600）并打印一次");
+    println!("  procnet api token new     生成 token 存本地 SQLite（meta 表）并打印一次");
     println!("  procnet api token show    查看当前 token");
     println!("  procnet api token delete  删除 token（revoke 同义）");
     println!("  顶层别名: procnet token [new|show|delete]");

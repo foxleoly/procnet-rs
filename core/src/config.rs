@@ -8,7 +8,7 @@ use std::{collections::HashMap, fs, path::PathBuf};
 
 use anyhow::Result;
 
-use crate::db::base_dir;
+use crate::db::{self, base_dir};
 
 #[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
 pub struct Config {
@@ -20,9 +20,6 @@ pub struct Config {
     pub ipip: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ipfo: Option<String>,
-    /// API 服务的访问 token（`procnet api token new` 生成，只存本机，0600）
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_token: Option<String>,
 }
 
 pub const SOURCES: &[&str] = &["ipinfo", "iplocate", "ipip", "ipfo"];
@@ -96,21 +93,64 @@ pub fn mask(k: &str) -> String {
     }
 }
 
-/// API token 读写（config.toml 权限 600；token 只落本机）
+/// API token 存本地 SQLite 的 meta 表（procnet.db，~/.config/procnet/；
+/// 不再放 config.toml——旧值在首次读取时一次性迁移进 db）
+const META_API_TOKEN: &str = "api_token";
+
 pub fn set_api_token(tok: &str) -> Result<()> {
-    let mut cfg = load()?;
-    cfg.api_token = Some(tok.to_string());
-    save(&cfg)?;
+    let conn = db::open()?;
+    db::set_meta(&conn, META_API_TOKEN, tok)?;
+    drop_legacy_api_token_key()?;
     Ok(())
 }
 
 pub fn api_token() -> Result<Option<String>> {
-    Ok(load()?.api_token)
+    let conn = db::open()?;
+    if let Some(t) = db::get_meta(&conn, META_API_TOKEN)? {
+        return Ok(Some(t));
+    }
+    // 一次性迁移：旧版存在 config.toml 里，搬进 db（写 meta 表）再清掉 config 里的旧 key
+    if let Some(legacy) = read_legacy_api_token()? {
+        db::set_meta(&conn, META_API_TOKEN, &legacy)?;
+        drop_legacy_api_token_key()?;
+        return Ok(Some(legacy));
+    }
+    Ok(None)
 }
 
 pub fn clear_api_token() -> Result<()> {
-    let mut cfg = load()?;
-    cfg.api_token = None;
+    let conn = db::open()?;
+    db::del_meta(&conn, META_API_TOKEN)?;
+    drop_legacy_api_token_key()?;
+    Ok(())
+}
+
+/// 读旧版 config.toml 里的 api_token（迁移前它存在那里）
+fn read_legacy_api_token() -> Result<Option<String>> {
+    #[derive(serde::Deserialize)]
+    struct Legacy {
+        api_token: Option<String>,
+    }
+    let p = path()?;
+    let Ok(text) = fs::read_to_string(&p) else {
+        return Ok(None);
+    };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(toml::from_str::<Legacy>(&text)?.api_token)
+}
+
+/// 重写 config.toml 去掉遗留的 api_token key（其他字段原样保留）
+fn drop_legacy_api_token_key() -> Result<()> {
+    let p = path()?;
+    let Ok(text) = fs::read_to_string(&p) else {
+        return Ok(());
+    };
+    if !text.contains("api_token") {
+        return Ok(());
+    }
+    let cfg = load()?; // 新 Config 已无该字段，解析时忽略
     save(&cfg)?;
     Ok(())
 }

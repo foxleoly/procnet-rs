@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::asn::AsnInfo;
 
@@ -77,8 +77,40 @@ fn create_tables(conn: &Connection) -> Result<()> {
             source    TEXT NOT NULL DEFAULT 'ip-api',
             fetched   INTEGER NOT NULL
         );
+
+        -- 通用本地设置（key/value）：API token 等只本机可见的配置都进这里，
+        -- 不再走 config.toml
+        CREATE TABLE IF NOT EXISTS meta (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
         "#,
     )?;
+    Ok(())
+}
+
+// ---------- meta（通用本地设置） ----------
+
+/// 写一条 meta（key 已存在则覆盖）
+pub fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES(?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+/// 读一条 meta；没有 → None
+pub fn get_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+        .optional()?)
+}
+
+/// 删一条 meta
+pub fn del_meta(conn: &Connection, key: &str) -> Result<()> {
+    conn.execute("DELETE FROM meta WHERE key = ?1", [key])?;
     Ok(())
 }
 
