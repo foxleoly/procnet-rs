@@ -16,7 +16,7 @@ jobs:
     name: Linux ${{ matrix.arch }}
     # self-hosted runner（192.168.145.162 上的 omarchy，labels: self-hosted,Linux,X64）。
     # 需要 nightly+r rust-src+bpf-linker+交叉 gcc，都已预装在这台 box 上。
-    runs-on: [self-hosted, linux]
+    runs-on: [self-hosted, Linux, X64]
     strategy:
       fail-fast: false
       matrix:
