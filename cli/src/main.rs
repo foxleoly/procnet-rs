@@ -13,7 +13,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use procnet_core::asn::AsnInfo;
 use procnet_core::fmt::{comm_of, dst_ip, fmt_bytes, is_private};
-mod api;
+use procnet_core::api;
+mod handshake;
 
 use procnet_types::{PeerKey, PeerVal, ProcVal};
 
@@ -101,10 +102,19 @@ fn main() -> Result<()> {
             let duration = parse_secs(args.get(2), 0)?;
             run_log(interval, duration)
         }
+        "daemon" => {
+            let action = match args.get(1).map(String::as_str) {
+                Some("install") => procnet_core::daemon::Action::Install,
+                Some("uninstall") => procnet_core::daemon::Action::Uninstall,
+                Some("status") => procnet_core::daemon::Action::Status,
+                _ => bail!("用法: procnet daemon <install|uninstall|status>"),
+            };
+            procnet_core::daemon::run(action)
+        }
         "api" => {
             let sub = args.get(1).map(|s| s.as_str()).unwrap_or("serve");
             match sub {
-                "serve" => api::serve(&args[2..]),
+                "serve" => api::serve(args.get(2..).unwrap_or_default()),
                 "token" => api::token_cmd(&args[2..]),
                 "-h" | "--help" | "help" => {
                     api::usage_api();
@@ -122,40 +132,7 @@ fn main() -> Result<()> {
                 api::token_cmd(&args[1..])
             }
         }
-        "query" => {
-            let mut last: i64 = 3600;
-            let mut pid: u32 = 0;
-            let mut by_peer = false;
-            let mut top: usize = 15;
-            let a: Vec<String> = args.iter().skip(1).cloned().collect();
-            let mut i = 0;
-            while i < a.len() {
-                match a[i].as_str() {
-                    "--pid" => {
-                        pid = a.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0);
-                        i += if a.get(i + 1).is_some() { 2 } else { 1 };
-                    }
-                    "--last" => {
-                        last = a.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(3600);
-                        i += if a.get(i + 1).is_some() { 2 } else { 1 };
-                    }
-                    "--by" => {
-                        if let Some(v) = a.get(i + 1) {
-                            by_peer = v == "peer";
-                            i += 2;
-                        } else {
-                            i += 1; // 孤立的 --by 不吞值，也不死循环
-                        }
-                    }
-                    "--top" => {
-                        top = a.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(15);
-                        i += if a.get(i + 1).is_some() { 2 } else { 1 };
-                    }
-                    _ => i += 1,
-                }
-            }
-            run_query(pid, last, by_peer, top)
-        }
+        "query" => procnet_core::query::run(&args[1..]),
         "-h" | "--help" | "help" => {
             usage();
             Ok(())
@@ -189,7 +166,8 @@ fn usage() {
     println!("  procnet whois <ip>...  IP 深查（逐个走在线源，需配 key）");
     println!("  procnet config set <源> <key> | rm <源> | list | test <源>");
     println!("  procnet log [间隔秒] [持续秒]   周期采集流量增量落 SQLite（需 root）");
-    println!("  procnet query [--pid N] [--last N] [--by peer] [--top N]");
+    println!("  procnet daemon <install|uninstall|status>  安装/管理 systemd 采集服务（需 sudo）");
+    println!("  procnet query [--pid N] [--last N] [--by peer|total] [--top N]");
     println!("  procnet api serve [--listen ADDR] [--token T]   本地 JSON API（数据源 log 采集的 SQLite）");
     println!("  procnet api token [new|show|delete]   生成/查看/删除 API token（其他端访问本机数据用）");
     println!("  procnet token [new|show|delete]   同上（顶层别名，直接创建/删除）");
@@ -273,10 +251,15 @@ fn print_snap_table(procs: &[(u64, ProcVal)]) {
 fn run_peers(secs: usize) -> Result<()> {
     require_root()?;
     let mut bpf = load_bpf()?;
+    let mut handshakes = handshake::Handshakes::attach(&mut bpf);
     println!("采集中… {secs} 秒");
     std::thread::sleep(Duration::from_secs(secs as u64));
     let procs = read_procs(&mut bpf)?;
     let peers = read_peers(&mut bpf)?;
+
+    if let Some(capture) = &mut handshakes {
+        capture.collect(&peers);
+    }
 
     // comm 查找表（peers 表要显示进程名）
     let comm_by_pid: HashMap<u64, [u8; 16]> =
@@ -293,7 +276,7 @@ fn run_peers(secs: usize) -> Result<()> {
     }
     let (asn_map, _src_map) = procnet_core::ipintel::resolve_with_source(&ips);
 
-    print_peers_table(&peers, &comm_by_pid, &asn_map);
+    print_peers_table(&peers, &comm_by_pid, &asn_map, handshakes.as_ref());
     if !ips.is_empty() {
         println!();
         println!("# IP 归属: 本地缓存 → ip-api.com → 兜底源（私网地址不查询）");
@@ -305,10 +288,11 @@ fn print_peers_table(
     peers: &[(PeerKey, PeerVal)],
     comm_by_pid: &HashMap<u64, [u8; 16]>,
     asn_map: &HashMap<String, Option<AsnInfo>>,
+    handshakes: Option<&handshake::Handshakes>,
 ) {
     println!(
-        "{:<8} {:<16} {:<40} {:>10} {:>10} {:<38}",
-        "PID", "COMM", "DST", "TX", "RX", "ASN/归属"
+        "{:<8} {:<16} {:<40} {:>10} {:>10} {:<38} {}",
+        "PID", "COMM", "PEER", "TX", "RX", "ASN/归属", "HOST"
     );
     let mut rows: Vec<&(PeerKey, PeerVal)> = peers.iter().collect();
     if rows.is_empty() {
@@ -338,9 +322,10 @@ fn print_peers_table(
             }
         };
         let asn_trunc: String = asn_cell.chars().take(36).collect();
+        let host = handshakes.and_then(|capture| capture.get(k)).map_or("-", |dest| dest.host.as_str());
         println!(
-            "{:<8} {:<16} {:<40} {:>10} {:>10} {:<38}",
-            pid, comm, dst, fmt_bytes(v.tx), fmt_bytes(v.rx), asn_trunc
+            "{:<8} {:<16} {:<40} {:>10} {:>10} {:<38} {}",
+            pid, comm, dst, fmt_bytes(v.tx), fmt_bytes(v.rx), asn_trunc, host
         );
     }
 }
@@ -554,6 +539,7 @@ fn test_source(source: &str) -> Result<()> {
 fn run_log(interval: usize, duration: usize) -> Result<()> {
     require_root()?;
     let mut bpf = load_bpf()?;
+    let mut handshakes = handshake::Handshakes::attach(&mut bpf);
     let now0 = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -595,10 +581,17 @@ fn run_log(interval: usize, duration: usize) -> Result<()> {
         eprintln!("[log] ts={ts} 回读 traffic 新写入 {n} 行（本次 rows={}）", rows.len());
         let comm_by_pid: HashMap<u64, [u8; 16]> =
             procs.iter().map(|(k, v)| (*k, v.comm)).collect();
-        let mut prows: Vec<(u32, String, String, u64, u64)> = Vec::new();
+        if let Some(capture) = &mut handshakes {
+            capture.collect(&peers);
+        }
+        let mut prows = Vec::new();
         for (k, v) in &peers {
             let key = (k.pid_tgid, *k);
             let p = prev_peer.get(&key).copied().unwrap_or((0, 0));
+            let (tx, rx) = (v.tx.saturating_sub(p.0), v.rx.saturating_sub(p.1));
+            if tx == 0 && rx == 0 {
+                continue;
+            }
             let comm = comm_by_pid
                 .get(&k.pid_tgid)
                 .map(|c| comm_of(c))
@@ -606,13 +599,16 @@ fn run_log(interval: usize, duration: usize) -> Result<()> {
             let peer = dst_ip(k.family, &k.daddr)
                 .map(|ip| format!("{}:{}", ip, u16::from_be(k.dport)))
                 .unwrap_or_else(|| format!("<family={}>", k.family));
-            prows.push((
-                k.pid_tgid as u32,
+            prows.push(procnet_core::db::PeerSample {
+                pid: k.pid_tgid as u32,
                 comm,
                 peer,
-                v.tx.saturating_sub(p.0),
-                v.rx.saturating_sub(p.1),
-            ));
+                protocol: if k.protocol == 6 { "TCP" } else { "UDP" },
+                tx,
+                rx,
+                destination: handshakes.as_ref().and_then(|capture| capture.get(k))
+                    .map(|dest| (dest.host.as_str(), dest.source)),
+            });
         }
         if let Err(e) = procnet_core::db::insert_peer_traffic(&mut conn, ts, &prows) {
             eprintln!("[log] 写 peer_traffic 失败: {e}");
@@ -639,52 +635,3 @@ fn run_log(interval: usize, duration: usize) -> Result<()> {
     Ok(())
 }
 
-/// query 模式：从 SQLite 读历史
-fn run_query(pid: u32, last: i64, by_peer: bool, top: usize) -> Result<()> {
-    let conn = procnet_core::db::open()?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0) as i64;
-    let since = now - last;
-    if by_peer {
-        let rows = procnet_core::db::query_peers(&conn, since, pid, top)?;
-        println!(
-            "{:<8} {:<16} {:<32} {:>12} {:>12}",
-            "PID", "COMM", "PEER", "TX", "RX"
-        );
-        if rows.is_empty() {
-            println!("  (近 {last}s 无数据——先跑 procnet log 采集)");
-        }
-        for (tgid, comm, peer, tx, rx) in &rows {
-            println!(
-                "{:<8} {:<16} {:<32} {:>12} {:>12}",
-                tgid,
-                comm,
-                peer,
-                fmt_bytes(*tx as u64),
-                fmt_bytes(*rx as u64)
-            );
-        }
-    } else {
-        let rows = procnet_core::db::query_process(&conn, since, pid)?;
-        println!(
-            "{:<8} {:<16} {:>12} {:>12} {:>12}",
-            "PID", "COMM", "TX", "RX", "TOTAL"
-        );
-        if rows.is_empty() {
-            println!("  (近 {last}s 无数据——先跑 procnet log 采集)");
-        }
-        for (tgid, comm, tx, rx) in &rows {
-            println!(
-                "{:<8} {:<16} {:>12} {:>12} {:>12}",
-                tgid,
-                comm,
-                fmt_bytes(*tx as u64),
-                fmt_bytes(*rx as u64),
-                fmt_bytes((*tx + *rx) as u64)
-            );
-        }
-    }
-    Ok(())
-}

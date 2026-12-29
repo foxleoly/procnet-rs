@@ -2,7 +2,10 @@
 //! Linux（eBPF 后端）与 macOS（nettop 后端）共用。
 
 pub mod asn;
+pub mod api;
 pub mod config;
+pub mod daemon;
 pub mod db;
 pub mod fmt;
 pub mod ipintel;
+pub mod query;

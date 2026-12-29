@@ -40,9 +40,14 @@ Artifact: `target/release/procnet` (single file, ~7.4 MB, with the eBPF object e
     ./procnet config set <src> <key>  # store an API key for ipinfo/iplocate/ipip/ipfo
     ./procnet config list|rm <src>|test <src>
     sudo ./procnet log [interval] [duration]  # sample eBPF deltas into SQLite
+    sudo ./procnet daemon install             # install and start the systemd collector
+    ./procnet daemon status                   # show service status (no sudo required)
+    sudo ./procnet daemon uninstall           # stop and remove the service
     ./procnet query [--pid N] [--last SECS] [--by peer|total] [--top N]
 
-Output columns: PID COMM DST TX RX ASN/owner.
+Output columns include PID, process, socket peer, traffic, ASN, and observed host.
+
+On Linux, `procnet log` and `procnet peers` observe the start of outbound TCP connections with eBPF on cgroup v2, using kernel BTF to correlate the handshake with socket counters. The peer table shows TLS SNI, HTTP `Host`, and HTTP `CONNECT` targets when visible. The socket peer is the proxy address for proxied connections. A `CONNECT` target written as an IP is shown as the requested IP. If the proxy resolves a hostname, its upstream IP is only visible at the proxy. Older samples and connections with no visible hostname, such as QUIC or TLS with ECH, have no domain. Packet contents are held only in bounded capture buffers. Only the observed target and its source are written to SQLite.
 
 ## ASN / IP intelligence
 
@@ -85,7 +90,16 @@ The macOS backend lives in `mac/` (binary `procnet-mac`) and reuses `core/`'s fo
     ./target/release/procnet-mac snap 5     # per-process traffic
     ./target/release/procnet-mac peers 5    # per process × peer + ASN
     ./target/release/procnet-mac watch      # periodic deltas
+    ./target/release/procnet-mac query [--pid N] [--last SECS] [--by peer|total] [--top N]
     ./target/release/procnet-mac asn 1.1.1.1
+
+Install the per-user LaunchAgent without `sudo`:
+
+    ./target/release/procnet-mac daemon install
+    ./target/release/procnet-mac daemon status
+    ./target/release/procnet-mac daemon uninstall
+
+Linux uses the systemd unit in `deploy/systemd/`. Installation requires `sudo` and preserves the invoking user's database directory through `SUDO_USER`. macOS installs the plist from `deploy/launchd/` as a login LaunchAgent that samples traffic with `nettop`, stores it in SQLite, and serves the token-protected API on TCP 8787. Use **Add host** in the Web GUI with the Mac's address and the output of `procnet-mac token show`. macOS provides process and socket traffic. Domain observations are available from the Linux eBPF collector.
 
 Differences from the Linux version:
 

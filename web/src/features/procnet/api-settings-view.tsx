@@ -18,7 +18,7 @@ import {
   procnetApi,
   setApiConfig,
   clearApiConfig,
-  Health,
+  type Health,
 } from '@/lib/procnet-api'
 import { PageHeader } from './common'
 
@@ -36,12 +36,9 @@ export function ApiSettingsView() {
   const test = (b?: string, t?: string) => {
     setTesting(true)
     setResult(null)
-    // 用当前表单值测试（未存盘也生效）
-    const saved = setApiConfig({ base: b ?? base, token: t ?? token })
-    void saved
     procnetApi
-      .health()
-      .then((h) => setResult(h))
+      .verifyHost({ base: b ?? base, token: t ?? token })
+      .then(setResult)
       .catch((e: unknown) =>
         setResult(e instanceof Error ? e.message : String(e)),
       )

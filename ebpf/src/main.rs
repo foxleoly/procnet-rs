@@ -20,6 +20,8 @@ use aya_ebpf::{
 };
 use procnet_types::{AF_INET, AF_INET6, PeerKey, PeerVal, ProcVal};
 
+mod handshake;
+
 // struct sock 内偏移（x86_64，vmlinux.h 的 sock_common 前缀，CONFIG_NET_NS=y）：
 //     0: skc_daddr    (__be32，网络序)
 //    12: skc_dport    (__be16，网络序)
@@ -68,7 +70,7 @@ unsafe fn read_bytes(sk: u64, off: u64, dst: &mut [u8]) {
 
 /// 记一次字节收发：rx=false 发送 / true 接收
 #[inline(always)]
-fn account(bytes: u64, rx: bool, sk: Option<u64>) {
+fn account(bytes: u64, rx: bool, sk: Option<u64>, tcp: bool) {
     // 按进程（tgid）聚合，避免同进程多线程产生重复行。
     // SK_STASH 仍用完整 pid_tgid：kprobe/kretprobe 需线程级配对。
     let pkey = bpf_get_current_pid_tgid() >> 32;
@@ -93,8 +95,12 @@ fn account(bytes: u64, rx: bool, sk: Option<u64>) {
 
     // 每(进程, 对端)聚合。未 connect 的 UDP 地址为 0，用户态显示 ?（已知限制）
     let mut pk = PeerKey::ZERO;
+    pk.protocol = if tcp { 6 } else { 17 };
     pk.pid_tgid = pkey;
     if let Some(sk) = sk {
+        if tcp {
+            pk.socket_cookie = handshake::socket_cookie(sk);
+        }
         unsafe {
             let fam = read_u16(sk, OFF_FAMILY).unwrap_or(0);
             if fam == AF_INET6 {
@@ -135,7 +141,7 @@ fn k_tcp_sendmsg(ctx: ProbeContext) -> u32 {
 fn r_tcp_sendmsg(ctx: RetProbeContext) -> u32 {
     let ret: i32 = ctx.ret();
     if ret > 0 {
-        account(ret as u64, false, unstash_sk());
+        account(ret as u64, false, unstash_sk(), true);
     }
     0
 }
@@ -153,7 +159,7 @@ fn k_tcp_recvmsg(ctx: ProbeContext) -> u32 {
 fn r_tcp_recvmsg(ctx: RetProbeContext) -> u32 {
     let ret: i32 = ctx.ret();
     if ret > 0 {
-        account(ret as u64, true, unstash_sk());
+        account(ret as u64, true, unstash_sk(), true);
     }
     0
 }
@@ -171,7 +177,7 @@ fn k_udp_sendmsg(ctx: ProbeContext) -> u32 {
 fn r_udp_sendmsg(ctx: RetProbeContext) -> u32 {
     let ret: i32 = ctx.ret();
     if ret > 0 {
-        account(ret as u64, false, unstash_sk());
+        account(ret as u64, false, unstash_sk(), false);
     }
     0
 }
@@ -189,7 +195,7 @@ fn k_udp_recvmsg(ctx: ProbeContext) -> u32 {
 fn r_udp_recvmsg(ctx: RetProbeContext) -> u32 {
     let ret: i32 = ctx.ret();
     if ret > 0 {
-        account(ret as u64, true, unstash_sk());
+        account(ret as u64, true, unstash_sk(), false);
     }
     0
 }
@@ -208,7 +214,7 @@ fn k_udpv6_sendmsg(ctx: ProbeContext) -> u32 {
 fn r_udpv6_sendmsg(ctx: RetProbeContext) -> u32 {
     let ret: i32 = ctx.ret();
     if ret > 0 {
-        account(ret as u64, false, unstash_sk());
+        account(ret as u64, false, unstash_sk(), false);
     }
     0
 }
@@ -225,7 +231,7 @@ fn k_udpv6_recvmsg(ctx: ProbeContext) -> u32 {
 fn r_udpv6_recvmsg(ctx: RetProbeContext) -> u32 {
     let ret: i32 = ctx.ret();
     if ret > 0 {
-        account(ret as u64, true, unstash_sk());
+        account(ret as u64, true, unstash_sk(), false);
     }
     0
 }

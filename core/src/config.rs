@@ -41,17 +41,43 @@ pub fn load() -> Result<Config> {
     Ok(cfg)
 }
 
-/// 写回 config.toml（权限 600）
-pub fn save(cfg: &Config) -> Result<()> {
-    let p = path()?;
-    let text = toml::to_string(cfg)?;
-    fs::write(&p, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o600))?;
+// Lock the directory inode so replacing config.toml cannot invalidate the lock.
+fn lock_config(path: &std::path::Path) -> Result<fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path.parent().expect("config path has a parent"))?;
+    loop {
+        if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(dir);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err.into());
+        }
     }
+}
+
+fn write_config(path: &std::path::Path, doc: &toml::Table) -> Result<()> {
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().expect("config path has a parent"))?;
+    if let Some((_, uid, gid)) = db::sudo_account()? {
+        db::chown_root_file(tmp.as_file(), uid, gid)?;
+    }
+    tmp.write_all(toml::to_string(doc)?.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
     Ok(())
+}
+
+fn read_config(path: &std::path::Path) -> Result<toml::Table> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(toml::from_str(&text)?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(toml::Table::new()),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// set <源> <key>；key 传空串表示删除
@@ -59,28 +85,19 @@ pub fn set(source: &str, key: &str) -> Result<()> {
     if !SOURCES.contains(&source) {
         anyhow::bail!("未知源: {source}（可选: {}）", SOURCES.join("/"));
     }
-    let mut cfg = load()?;
-    let f = field_mut(&mut cfg, source);
+    let path = path()?;
+    let _lock = lock_config(&path)?;
+    let mut doc = read_config(&path)?;
     if key.is_empty() {
-        *f = None;
+        doc.remove(source);
     } else {
-        *f = Some(key.to_string());
+        doc.insert(source.into(), toml::Value::String(key.into()));
     }
-    save(&cfg)?;
-    Ok(())
+    write_config(&path, &doc)
 }
 
 pub fn rm(source: &str) -> Result<()> {
     set(source, "")
-}
-
-fn field_mut<'a>(cfg: &'a mut Config, source: &str) -> &'a mut Option<String> {
-    match source {
-        "ipinfo" => &mut cfg.ipinfo,
-        "iplocate" => &mut cfg.iplocate,
-        "ipip" => &mut cfg.ipip,
-        _ => &mut cfg.ipfo,
-    }
 }
 
 /// 脱敏：前 4 位 + ****
@@ -98,61 +115,72 @@ pub fn mask(k: &str) -> String {
 const META_API_TOKEN: &str = "api_token";
 
 pub fn set_api_token(tok: &str) -> Result<()> {
+    anyhow::ensure!(!tok.trim().is_empty(), "token 不能为空");
+    store_api_token(tok)
+}
+
+pub fn clear_api_token() -> Result<()> {
+    // An empty stored value records revocation even if legacy cleanup failed.
+    store_api_token("")
+}
+
+fn store_api_token(token: &str) -> Result<()> {
     let conn = db::open()?;
-    db::set_meta(&conn, META_API_TOKEN, tok)?;
-    drop_legacy_api_token_key()?;
+    db::set_meta(&conn, META_API_TOKEN, token)?;
+    if std::env::var_os("PROCNET_DB").is_none() {
+        warn_cleanup((|| {
+            let path = path()?;
+            let _lock = lock_config(&path)?;
+            let mut doc = read_config(&path)?;
+            remove_legacy_token(&path, &mut doc)
+        })());
+    }
     Ok(())
 }
 
 pub fn api_token() -> Result<Option<String>> {
-    let conn = db::open()?;
-    if let Some(t) = db::get_meta(&conn, META_API_TOKEN)? {
-        return Ok(Some(t));
+    let mut conn = db::open()?;
+    if let Some(token) = db::get_meta(&conn, META_API_TOKEN)? {
+        return Ok(nonblank(token));
     }
-    // 一次性迁移：旧版存在 config.toml 里，搬进 db（写 meta 表）再清掉 config 里的旧 key
-    if let Some(legacy) = read_legacy_api_token()? {
-        db::set_meta(&conn, META_API_TOKEN, &legacy)?;
-        drop_legacy_api_token_key()?;
-        return Ok(Some(legacy));
+    if std::env::var_os("PROCNET_DB").is_some() {
+        return Ok(None);
     }
-    Ok(None)
+
+    let path = path()?;
+    let _lock = lock_config(&path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(token) = db::get_meta(&tx, META_API_TOKEN)? {
+        return Ok(nonblank(token));
+    }
+    let mut doc = read_config(&path)?;
+    let Some(legacy) = doc.get(META_API_TOKEN).and_then(toml::Value::as_str) else {
+        anyhow::ensure!(!doc.contains_key(META_API_TOKEN), "旧 API token 必须是字符串");
+        return Ok(None);
+    };
+    let token = nonblank(legacy.to_owned());
+    db::set_meta(&tx, META_API_TOKEN, token.as_deref().unwrap_or_default())?;
+    tx.commit()?;
+    warn_cleanup(remove_legacy_token(&path, &mut doc));
+    Ok(token)
 }
 
-pub fn clear_api_token() -> Result<()> {
-    let conn = db::open()?;
-    db::del_meta(&conn, META_API_TOKEN)?;
-    drop_legacy_api_token_key()?;
+fn nonblank(token: String) -> Option<String> {
+    (!token.trim().is_empty()).then_some(token)
+}
+
+fn remove_legacy_token(path: &std::path::Path, doc: &mut toml::Table) -> Result<()> {
+    if doc.remove(META_API_TOKEN).is_some() {
+        write_config(path, doc)?;
+    }
     Ok(())
 }
 
-/// 读旧版 config.toml 里的 api_token（迁移前它存在那里）
-fn read_legacy_api_token() -> Result<Option<String>> {
-    #[derive(serde::Deserialize)]
-    struct Legacy {
-        api_token: Option<String>,
+fn warn_cleanup(result: Result<()>) {
+    if result.is_err() {
+        // TOML errors can contain the original line, including credentials.
+        eprintln!("[config] SQLite token 已更新，未能清理 config.toml 中的旧 token");
     }
-    let p = path()?;
-    let Ok(text) = fs::read_to_string(&p) else {
-        return Ok(None);
-    };
-    if text.trim().is_empty() {
-        return Ok(None);
-    }
-    Ok(toml::from_str::<Legacy>(&text)?.api_token)
-}
-
-/// 重写 config.toml 去掉遗留的 api_token key（其他字段原样保留）
-fn drop_legacy_api_token_key() -> Result<()> {
-    let p = path()?;
-    let Ok(text) = fs::read_to_string(&p) else {
-        return Ok(());
-    };
-    if !text.contains("api_token") {
-        return Ok(());
-    }
-    let cfg = load()?; // 新 Config 已无该字段，解析时忽略
-    save(&cfg)?;
-    Ok(())
 }
 
 pub fn describe(cfg: &Config) -> Vec<(String, Option<String>)> {

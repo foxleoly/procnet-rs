@@ -22,13 +22,14 @@ impl ProcVal {
 }
 
 /// 每(进程, 对端)聚合。daddr 统一 16 字节：IPv4 存前 4 字节（网络序），IPv6 占满。
-/// 显式 _tail 补齐到 40 字节。
+/// TCP 可按 socket cookie 区分连接，显式 _tail 补齐到 48 字节。
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PeerKey {
     pub pid_tgid: u64,
+    pub socket_cookie: u64,
     pub family: u32,
-    pub pad: u32,
+    pub protocol: u32,
     pub daddr: [u8; 16],
     pub dport: u16, // 网络字节序（skc_dport 原样）
     pub pad2: u16,
@@ -36,7 +37,7 @@ pub struct PeerKey {
 }
 
 impl PeerKey {
-    pub const ZERO: Self = Self { pid_tgid: 0, family: 0, pad: 0, daddr: [0; 16], dport: 0, pad2: 0, _tail: [0; 4] };
+    pub const ZERO: Self = Self { pid_tgid: 0, socket_cookie: 0, family: 0, protocol: 0, daddr: [0; 16], dport: 0, pad2: 0, _tail: [0; 4] };
 }
 
 /// 每(进程, 对端)字节计数
@@ -49,6 +50,16 @@ pub struct PeerVal {
 
 impl PeerVal {
     pub const ZERO: Self = Self { tx: 0, rx: 0 };
+}
+
+pub const HANDSHAKE_LIMIT: usize = 8192;
+
+/// Header of a ring buffer event, followed by `len` bytes from the TCP stream.
+#[repr(C)]
+pub struct HandshakeChunk {
+    pub socket_cookie: u64,
+    pub offset: u32,
+    pub len: u32,
 }
 
 #[cfg(feature = "pod")]

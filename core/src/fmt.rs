@@ -1,6 +1,6 @@
 //! 格式化与私网过滤。
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// 字节数：<1000 显示整数 B，否则一位小数 + 单位
 pub fn fmt_bytes(v: u64) -> String {
@@ -45,6 +45,22 @@ pub fn dst_ip(family: u32, daddr: &[u8; 16]) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Stored Linux peers use an unbracketed IPv6 address; macOS peers use brackets.
+pub(crate) fn peer_address(peer: &str) -> Option<(IpAddr, u16)> {
+    let (host, port) = peer.rsplit_once(':')?;
+    let host = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
+    let ip = if let Some((address, _zone)) = host.split_once('%') {
+        IpAddr::V6(address.parse().ok()?)
+    } else {
+        host.parse::<IpAddr>().ok()?
+    };
+    let ip = match ip {
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
+        ip => ip,
+    };
+    Some((ip, port.parse().ok()?))
 }
 
 /// 私网/保留地址判断（含 ::1）

@@ -12,7 +12,6 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as AuthenticatedRouteRouteImport } from './routes/_authenticated/route'
 import { Route as AuthenticatedIndexRouteImport } from './routes/_authenticated/index'
 import { Route as AuthenticatedPeersRouteImport } from './routes/_authenticated/peers'
-import { Route as AuthenticatedAsnRouteImport } from './routes/_authenticated/asn'
 import { Route as AuthenticatedApiSettingsRouteImport } from './routes/_authenticated/api-settings'
 import { Route as errors503RouteImport } from './routes/(errors)/503'
 import { Route as errors500RouteImport } from './routes/(errors)/500'
@@ -49,11 +48,6 @@ const AuthenticatedIndexRoute = AuthenticatedIndexRouteImport.update({
 const AuthenticatedPeersRoute = AuthenticatedPeersRouteImport.update({
   id: '/peers',
   path: '/peers',
-  getParentRoute: () => AuthenticatedRouteRoute,
-} as any)
-const AuthenticatedAsnRoute = AuthenticatedAsnRouteImport.update({
-  id: '/asn',
-  path: '/asn',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
 const AuthenticatedApiSettingsRoute =
@@ -195,7 +189,6 @@ export interface FileRoutesByFullPath {
   '/500': typeof errors500Route
   '/503': typeof errors503Route
   '/api-settings': typeof AuthenticatedApiSettingsRoute
-  '/asn': typeof AuthenticatedAsnRoute
   '/peers': typeof AuthenticatedPeersRoute
   '/errors/$error': typeof AuthenticatedErrorsErrorRoute
   '/settings/account': typeof AuthenticatedSettingsAccountRoute
@@ -221,7 +214,6 @@ export interface FileRoutesByTo {
   '/500': typeof errors500Route
   '/503': typeof errors503Route
   '/api-settings': typeof AuthenticatedApiSettingsRoute
-  '/asn': typeof AuthenticatedAsnRoute
   '/peers': typeof AuthenticatedPeersRoute
   '/': typeof AuthenticatedIndexRoute
   '/errors/$error': typeof AuthenticatedErrorsErrorRoute
@@ -251,7 +243,6 @@ export interface FileRoutesById {
   '/(errors)/500': typeof errors500Route
   '/(errors)/503': typeof errors503Route
   '/_authenticated/api-settings': typeof AuthenticatedApiSettingsRoute
-  '/_authenticated/asn': typeof AuthenticatedAsnRoute
   '/_authenticated/peers': typeof AuthenticatedPeersRoute
   '/_authenticated/': typeof AuthenticatedIndexRoute
   '/_authenticated/errors/$error': typeof AuthenticatedErrorsErrorRoute
@@ -282,7 +273,6 @@ export interface FileRouteTypes {
     | '/500'
     | '/503'
     | '/api-settings'
-    | '/asn'
     | '/peers'
     | '/errors/$error'
     | '/settings/account'
@@ -308,7 +298,6 @@ export interface FileRouteTypes {
     | '/500'
     | '/503'
     | '/api-settings'
-    | '/asn'
     | '/peers'
     | '/'
     | '/errors/$error'
@@ -337,7 +326,6 @@ export interface FileRouteTypes {
     | '/(errors)/500'
     | '/(errors)/503'
     | '/_authenticated/api-settings'
-    | '/_authenticated/asn'
     | '/_authenticated/peers'
     | '/_authenticated/'
     | '/_authenticated/errors/$error'
@@ -388,13 +376,6 @@ declare module '@tanstack/react-router' {
       path: '/peers'
       fullPath: '/peers'
       preLoaderRoute: typeof AuthenticatedPeersRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/_authenticated/asn': {
-      id: '/_authenticated/asn'
-      path: '/asn'
-      fullPath: '/asn'
-      preLoaderRoute: typeof AuthenticatedAsnRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/api-settings': {
@@ -587,7 +568,6 @@ const AuthenticatedSettingsRouteRouteWithChildren =
 interface AuthenticatedRouteRouteChildren {
   AuthenticatedSettingsRouteRoute: typeof AuthenticatedSettingsRouteRouteWithChildren
   AuthenticatedApiSettingsRoute: typeof AuthenticatedApiSettingsRoute
-  AuthenticatedAsnRoute: typeof AuthenticatedAsnRoute
   AuthenticatedPeersRoute: typeof AuthenticatedPeersRoute
   AuthenticatedIndexRoute: typeof AuthenticatedIndexRoute
   AuthenticatedErrorsErrorRoute: typeof AuthenticatedErrorsErrorRoute
@@ -601,7 +581,6 @@ interface AuthenticatedRouteRouteChildren {
 const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedSettingsRouteRoute: AuthenticatedSettingsRouteRouteWithChildren,
   AuthenticatedApiSettingsRoute: AuthenticatedApiSettingsRoute,
-  AuthenticatedAsnRoute: AuthenticatedAsnRoute,
   AuthenticatedPeersRoute: AuthenticatedPeersRoute,
   AuthenticatedIndexRoute: AuthenticatedIndexRoute,
   AuthenticatedErrorsErrorRoute: AuthenticatedErrorsErrorRoute,

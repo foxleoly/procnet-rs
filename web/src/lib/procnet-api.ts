@@ -44,8 +44,12 @@ export interface PeerRow {
   pid: number
   comm: string
   peer: string
+  protocol?: 'TCP' | 'UDP' | null
   ip: string
   port: number | null
+  domain?: string | null
+  target_ip?: string | null
+  destination_source?: string | null
   asn: AsnInfo | null
   tx_bytes: number
   rx_bytes: number
@@ -61,6 +65,11 @@ export interface PeersResp {
   top: number
   now: number
   rows: PeerRow[]
+}
+
+export interface PeerIpTraffic {
+  total_bytes: number
+  rows: { ip: string; total_bytes: number }[]
 }
 
 export interface AsnRow {
@@ -137,17 +146,12 @@ class ApiError extends Error {
   }
 }
 
-function origin(): string {
-  const { base } = getApiConfig()
-  return base || window.location.origin
-}
-
 async function get<T>(
   path: string,
   params?: Record<string, string | number | undefined>,
+  { base, token }: ApiConfig = getApiConfig(),
 ): Promise<T> {
-  const { token } = getApiConfig()
-  const u = new URL(path, origin())
+  const u = new URL(path, base || window.location.origin)
   if (params) {
     for (const [k, v] of Object.entries(params)) {
       if (v !== undefined && v !== '') u.searchParams.set(k, String(v))
@@ -178,18 +182,26 @@ async function get<T>(
 }
 
 export const procnetApi = {
+  verifyHost: async (config: ApiConfig) => {
+    const health = await get<Health>('/api/health', undefined, config)
+    await get<TrafficResp>('/api/traffic', { since: 1 }, config)
+    return health
+  },
   health: () => get<Health>('/api/health'),
   traffic: (opts?: { since?: number; pid?: number }) =>
     get<TrafficResp>('/api/traffic', {
       since: opts?.since,
       pid: opts?.pid || undefined,
     }),
-  peers: (opts?: { since?: number; pid?: number; top?: number }) =>
+  peers: (opts?: { since?: number; pid?: number; pidPrefix?: string; name?: string; top?: number }) =>
     get<PeersResp>('/api/peers', {
       since: opts?.since,
       pid: opts?.pid || undefined,
+      pid_prefix: opts?.pidPrefix,
+      name: opts?.name,
       top: opts?.top,
     }),
+  peerIps: (since: number) => get<PeerIpTraffic>('/api/peer-ips', { since }),
   asn: (ips: string) => get<AsnResp>('/api/asn', { ip: ips }),
 }
 

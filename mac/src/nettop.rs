@@ -19,7 +19,7 @@ enum Line {
     /// 进程汇总行：name.pid + 累计字节
     Proc { name: String, pid: u32, bytes_in: u64, bytes_out: u64 },
     /// 连接行：归属进程 + 对端地址 + 累计字节
-    Conn { name: String, pid: u32, remote: String, bytes_in: u64, bytes_out: u64 },
+    Conn { name: String, pid: u32, socket: String, remote: String, bytes_in: u64, bytes_out: u64 },
 }
 
 /// 跑 nettop CSV 模式，返回全部输出
@@ -76,7 +76,15 @@ fn parse_lines(csv: &str) -> Vec<(u64, Line)> {
                 Line::Conn {
                     name,
                     pid,
-                    remote: remote.trim().to_string(),
+                    socket: second.to_string(),
+                    remote: if second.starts_with("tcp6 ") || second.starts_with("udp6 ") {
+                        match remote.rsplit_once('.') {
+                            Some((ip, port)) if port.parse::<u16>().is_ok() => format!("[{ip}]:{port}"),
+                            _ => remote.to_string(),
+                        }
+                    } else {
+                        remote.to_string()
+                    },
                     bytes_in: parse_u64(f[4]),
                     bytes_out: parse_u64(f[5]),
                 },
@@ -194,9 +202,10 @@ pub fn run_watch() -> Result<()> {
     }
 }
 
-pub fn run_peers(secs: usize) -> Result<()> {
-    let csv = nettop_csv(&["-L", "2", "-s", &secs.to_string(), "-x", "-n"])?;
-    let samples = split_samples(parse_lines(&csv));
+type PeerDeltas = HashMap<(u32, String, &'static str), (String, u64, u64)>;
+
+fn peer_deltas(csv: &str) -> Result<PeerDeltas> {
+    let samples = split_samples(parse_lines(csv));
     if samples.len() < 2 {
         bail!("nettop 采样不足（{} 组），稍后再试", samples.len());
     }
@@ -204,25 +213,60 @@ pub fn run_peers(secs: usize) -> Result<()> {
     let last = &samples[samples.len() - 1];
     let mut base: HashMap<(u32, String), (u64, u64)> = HashMap::new();
     for l in first {
-        if let Line::Conn { pid, remote, bytes_in, bytes_out, .. } = l {
-            base.insert((*pid, remote.clone()), (*bytes_in, *bytes_out));
+        if let Line::Conn { pid, socket, bytes_in, bytes_out, .. } = l {
+            base.insert((*pid, socket.clone()), (*bytes_in, *bytes_out));
         }
     }
     // 按 (pid, remote) 聚合差值
-    let mut agg: HashMap<(u32, String), (String, u64, u64)> = HashMap::new();
+    let mut agg = PeerDeltas::new();
     for l in last {
-        if let Line::Conn { name, pid, remote, bytes_in, bytes_out } = l {
-            let b = base.get(&(*pid, remote.clone())).copied().unwrap_or((0, 0));
+        if let Line::Conn { name, pid, socket, remote, bytes_in, bytes_out } = l {
+            let b = base.get(&(*pid, socket.clone())).copied().unwrap_or((0, 0));
+            let protocol = if socket.starts_with("tcp") { "TCP" } else if socket.starts_with("udp") { "UDP" } else { "" };
             let e = agg
-                .entry((*pid, remote.clone()))
+                .entry((*pid, remote.clone(), protocol))
                 .or_insert_with(|| (name.clone(), 0, 0));
             e.1 = e.1.saturating_add(bytes_out.saturating_sub(b.1));
             e.2 = e.2.saturating_add(bytes_in.saturating_sub(b.0));
         }
     }
+    Ok(agg)
+}
+
+pub fn collect() {
+    loop {
+        if let Err(error) = collect_samples() {
+            eprintln!("采集失败: {error:#}");
+            sleep(Duration::from_secs(2));
+        }
+    }
+}
+
+fn collect_samples() -> Result<()> {
+    use procnet_core::db::{self, PeerSample};
+    let mut conn = db::open()?;
+    loop {
+        let csv = nettop_csv(&["-L", "2", "-s", "2", "-x", "-n"])?;
+        let traffic = snap_delta(&csv)?;
+        let peers: Vec<_> = peer_deltas(&csv)?
+            .into_iter()
+            .filter(|(_, (_, tx, rx))| *tx != 0 || *rx != 0)
+            .map(|((pid, peer, protocol), (comm, tx, rx))| PeerSample {
+                pid, comm, peer, protocol, tx, rx, destination: None,
+            })
+            .collect();
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
+        db::insert_traffic(&mut conn, ts, &traffic)?;
+        db::insert_peer_traffic(&mut conn, ts, &peers)?;
+    }
+}
+
+pub fn run_peers(secs: usize) -> Result<()> {
+    let csv = nettop_csv(&["-L", "2", "-s", &secs.to_string(), "-x", "-n"])?;
+    let agg = peer_deltas(&csv)?;
     // 收集公网 IP 查 ASN
     let mut ips: Vec<String> = Vec::new();
-    for ((_, remote), _) in &agg {
+    for (_, remote, _) in agg.keys() {
         let ip = ip_of(remote);
         if !procnet_core::fmt::is_private(&ip) && !ips.contains(&ip) {
             ips.push(ip);
@@ -235,9 +279,9 @@ pub fn run_peers(secs: usize) -> Result<()> {
         "{:<8} {:<16} {:<40} {:>10} {:>10} {:<38}",
         "PID", "COMM", "DST", "TX", "RX", "ASN/归属"
     );
-    let mut rows: Vec<((u32, String), (String, u64, u64))> = agg.into_iter().collect();
+    let mut rows: Vec<_> = agg.into_iter().collect();
     rows.sort_by_key(|(_, (_, tx, rx))| std::cmp::Reverse(tx.saturating_add(*rx)));
-    for ((pid, remote), (name, tx, rx)) in &rows {
+    for ((pid, remote, _), (name, tx, rx)) in &rows {
         let n: String = name.chars().take(16).collect();
         let ip = ip_of(remote);
         let cell = if procnet_core::fmt::is_private(&ip) {

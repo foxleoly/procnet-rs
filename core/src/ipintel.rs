@@ -3,7 +3,7 @@
 
 use std::{
     collections::HashMap,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -24,6 +24,21 @@ pub fn resolve(ips: &[String]) -> HashMap<String, Option<AsnInfo>> {
 /// 解析并附带每个 IP 命中的 source 名。
 pub fn resolve_with_source(
     ips: &[String],
+) -> (HashMap<String, Option<AsnInfo>>, HashMap<String, String>) {
+    resolve_inner(ips, None)
+}
+
+/// Limit the time spent trying additional online sources for an HTTP request.
+pub fn resolve_until(
+    ips: &[String],
+    deadline: Instant,
+) -> (HashMap<String, Option<AsnInfo>>, HashMap<String, String>) {
+    resolve_inner(ips, Some(deadline))
+}
+
+fn resolve_inner(
+    ips: &[String],
+    deadline: Option<Instant>,
 ) -> (HashMap<String, Option<AsnInfo>>, HashMap<String, String>) {
     let mut out: HashMap<String, Option<AsnInfo>> = HashMap::new();
     let mut src: HashMap<String, String> = HashMap::new();
@@ -75,12 +90,18 @@ pub fn resolve_with_source(
     // ②③ 在线源补齐
     if !need.is_empty() {
         let cfg = config::load().unwrap_or_default();
-        online_only(&need, &mut out, &mut src, &cfg);
+        online_only(&need, &mut out, &mut src, &cfg, deadline);
     }
 
     // 写回库（仅在线源新解析成功的；同时刷新掉 stale 标记）
     if let Some(conn) = &mut conn_opt {
         for (ip, info) in &out {
+            if let Some(end) = deadline {
+                let remaining = end.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || conn.busy_timeout(remaining.min(Duration::from_secs(5))).is_err() {
+                    break;
+                }
+            }
             if let Some(info) = info {
                 let s = src.get(ip).cloned().unwrap_or_else(|| "ip-api".into());
                 let clean: String = s
@@ -113,21 +134,19 @@ fn online_only(
     out: &mut HashMap<String, Option<AsnInfo>>,
     src: &mut HashMap<String, String>,
     cfg: &Config,
+    deadline: Option<Instant>,
 ) {
-    let mut remaining: Vec<String> = ips.to_vec();
-
     // ② ip-api 批量（永远可用，免费）
-    remaining = batch_ipapi(&remaining, out, src);
+    let mut remaining = batch_ipapi(ips, out, src, deadline);
     if remaining.is_empty() {
         return;
     }
 
     // 有 key 的源先走批量（iplocate 批量）
     if has_key_local(cfg, "iplocate") {
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(10)))
-            .build();
-        let agent = ureq::Agent::new_with_config(agent);
+        let Some(agent) = online_agent(deadline, Duration::from_secs(10)) else {
+            return;
+        };
         if batch_iplocate(&agent, cfg, &remaining, out, src) {
             remaining.retain(|ip| out.get(ip).is_none());
         }
@@ -137,22 +156,59 @@ fn online_only(
     }
 
     // 逐个兜底
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(8)))
-        .build();
-    let agent = ureq::Agent::new_with_config(agent);
+    let shared_agent = deadline.is_none().then(|| online_agent(None, Duration::from_secs(8))).flatten();
     let order: &[&str] = &["iplocate", "ipinfo", "ripe", "ipip", "ipfo", "ip138"];
     for s in order {
         if remaining.is_empty() {
             break;
         }
-        for ip in remaining.clone() {
-            if let Some(info) = single_query(&agent, cfg, s, &ip) {
+        for ip in &remaining {
+            let limited;
+            let agent = if let Some(agent) = &shared_agent {
+                agent
+            } else {
+                let Some(agent) = online_agent(deadline, Duration::from_secs(8)) else {
+                    return;
+                };
+                limited = agent;
+                &limited
+            };
+            if let Some(info) = single_query(agent, cfg, s, ip) {
                 out.insert(ip.clone(), Some(info));
-                src.insert(ip, s.to_string());
+                src.insert(ip.clone(), s.to_string());
             }
         }
         remaining.retain(|ip| out.get(ip).is_none());
+    }
+}
+
+fn online_agent(deadline: Option<Instant>, cap: Duration) -> Option<ureq::Agent> {
+    let timeout = deadline.map_or(cap, |end| cap.min(end.saturating_duration_since(Instant::now())));
+    (!timeout.is_zero()).then(|| {
+        let mut config = ureq::Agent::config_builder().timeout_global(Some(timeout));
+        if deadline.is_some() {
+            config = config.timeout_resolve(Some(timeout.min(Duration::from_secs(2))));
+        }
+        ureq::Agent::new_with_config(config.build())
+    })
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::{online_agent, Duration, Instant};
+
+    #[test]
+    fn expired_deadline_does_not_start_an_online_request() {
+        assert!(online_agent(Some(Instant::now()), Duration::from_secs(8)).is_none());
+    }
+
+    #[test]
+    fn remaining_budget_caps_upstream_timeouts() {
+        let budget = Duration::from_millis(250);
+        let agent = online_agent(Some(Instant::now() + budget), Duration::from_secs(8)).unwrap();
+        let timeouts = agent.config().timeouts();
+        assert!(timeouts.global.unwrap() <= budget);
+        assert!(timeouts.resolve.unwrap() <= budget);
     }
 }
 
@@ -177,19 +233,24 @@ fn batch_ipapi(
     ips: &[String],
     out: &mut HashMap<String, Option<AsnInfo>>,
     src: &mut HashMap<String, String>,
+    deadline: Option<Instant>,
 ) -> Vec<String> {
-    let mut unresolved: Vec<String> = Vec::new();
-    if ips.is_empty() {
-        return unresolved;
-    }
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(10)))
-        .build();
-    let agent = ureq::Agent::new_with_config(agent);
+    let mut unresolved = Vec::new();
     const MAX: usize = 100;
-    for chunk in ips.chunks(MAX) {
-        let chunk: Vec<String> = chunk.to_vec();
-        match api_batch_watchdog(&agent, &chunk) {
+    for (index, chunk) in ips.chunks(MAX).enumerate() {
+        if index > 0 {
+            let pause = Duration::from_millis(1400);
+            if deadline.is_some_and(|end| end.saturating_duration_since(Instant::now()) <= pause) {
+                unresolved.extend_from_slice(&ips[index * MAX..]);
+                break;
+            }
+            std::thread::sleep(pause);
+        }
+        let Some(agent) = online_agent(deadline, Duration::from_secs(10)) else {
+            unresolved.extend_from_slice(&ips[index * MAX..]);
+            break;
+        };
+        match api_batch(&agent, chunk) {
             Ok(list) => {
                 let got: std::collections::HashSet<String> =
                     list.iter().map(|r| r.ip.clone()).collect();
@@ -205,7 +266,7 @@ fn batch_ipapi(
                     );
                     src.insert(r.ip.clone(), "ip-api".to_string());
                 }
-                for ip in &chunk {
+                for ip in chunk {
                     if !got.contains(ip) {
                         unresolved.push(ip.clone());
                     }
@@ -216,10 +277,6 @@ fn batch_ipapi(
                 unresolved.extend(chunk.iter().cloned());
             }
         }
-        if chunk.len() < MAX {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(1400));
     }
     unresolved.dedup();
     unresolved
@@ -230,22 +287,6 @@ fn split_asn(raw: &str) -> (String, String) {
     let a = it.next().unwrap_or("").trim().to_string();
     let o = it.next().unwrap_or("").trim().to_string();
     (a, o)
-}
-
-fn api_batch_watchdog(agent: &ureq::Agent, ips: &[String]) -> Result<Vec<IpApiRow>> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let ips = ips.to_vec();
-    let agent_clone = agent.clone();
-    std::thread::spawn(move || {
-        let _ = tx.send(api_batch(&agent_clone, &ips));
-    });
-    match rx.recv_timeout(Duration::from_secs(20)) {
-        Ok(r) => r,
-        Err(_) => {
-            eprintln!("[ipintel] ip-api 20s 超时，本批跳过");
-            Err(anyhow::anyhow!("ip-api timeout"))
-        }
-    }
 }
 
 fn api_batch(agent: &ureq::Agent, ips: &[String]) -> Result<Vec<IpApiRow>> {

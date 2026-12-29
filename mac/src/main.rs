@@ -20,6 +20,27 @@ fn main() -> Result<()> {
         "snap" => nettop::run_snap(parse_secs(args.get(1), 5)?),
         "peers" => nettop::run_peers(parse_secs(args.get(1), 5)?),
         "watch" => nettop::run_watch(),
+        "query" => procnet_core::query::run(&args[1..]),
+        "token" => procnet_core::api::token_cmd(&args[1..]),
+        "collect" => {
+            std::thread::spawn(nettop::collect);
+            procnet_core::api::serve(&args[1..])
+        }
+        "daemon" => {
+            let action = match args.get(1).map(String::as_str) {
+                Some("install") => {
+                    #[cfg(target_os = "macos")]
+                    if procnet_core::config::api_token()?.is_none() {
+                        procnet_core::config::set_api_token(&procnet_core::api::gen_token()?)?;
+                    }
+                    procnet_core::daemon::Action::Install
+                }
+                Some("uninstall") => procnet_core::daemon::Action::Uninstall,
+                Some("status") => procnet_core::daemon::Action::Status,
+                _ => bail!("用法: procnet-mac daemon <install|uninstall|status>"),
+            };
+            procnet_core::daemon::run(action)
+        }
         "asn" => {
             if args.len() < 2 {
                 bail!("用法: procnet-mac asn <ip>...");
@@ -107,6 +128,8 @@ fn usage() {
     println!("  procnet-mac snap [秒]    每进程累计统计（默认 5 秒）");
     println!("  procnet-mac peers [秒]   每进程 × 对端 + ASN 归属（默认 5 秒）");
     println!("  procnet-mac watch        周期增量刷新（Ctrl-C 退出）");
+    println!("  procnet-mac query [--pid N] [--last N] [--by peer|total] [--top N]");
+    println!("  procnet-mac daemon <install|uninstall|status>  安装/管理 LaunchAgent");
     println!("  procnet-mac asn <ip>...  单次 IP→ASN 查询");
     println!();
     println!("提示: 非 root 只能看到本用户进程；全系统数据用 sudo。");

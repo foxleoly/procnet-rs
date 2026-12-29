@@ -1,64 +1,151 @@
-// 进程 × 对端（/api/peers），附本地 ASN 缓存
-import { useState } from 'react'
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from '@/components/ui/card'
+import { useEffect, useRef, useState } from 'react'
+import { Network, Globe } from 'lucide-react'
+import { procnetApi, type AsnRow, type PeerRow } from '@/lib/procnet-api'
+import { Badge } from '@/components/ui/badge'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Input } from '@/components/ui/input'
+import { Skeleton } from '@/components/ui/skeleton'
 import {
   Table,
   TableBody,
   TableCell,
-  TableHead,
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { Badge } from '@/components/ui/badge'
-import { Skeleton } from '@/components/ui/skeleton'
-import { Input } from '@/components/ui/input'
-import { Network, Globe } from 'lucide-react'
-import { procnetApi, PeerRow } from '@/lib/procnet-api'
-import {
-  ApiErrorBanner,
-  PageHeader,
-  usePolling,
-  WindowSelect,
-} from './common'
+import { ApiErrorBanner, PageHeader, usePolling, WindowSelect } from './common'
+import { sortRows, type TableSort } from './sort-rows'
+import { SortableHead } from './sortable-head'
+
+const peerColumns = [
+  { key: 'pid', label: 'PID', numeric: true },
+  { key: 'comm', label: '进程' },
+  { key: 'peer', label: 'Socket 对端' },
+  { key: 'protocol', label: '协议' },
+  { key: 'domain', label: '访问域名' },
+  {
+    key: 'target_ip',
+    label: '请求目标 IP',
+    title: '请求中显式指定的目标 IP，例如 HTTP CONNECT 直填 IP',
+  },
+  {
+    key: 'asn',
+    label: '对端 ASN',
+    title: 'Socket 对端的 ASN，公网地址自动查询',
+  },
+  { key: 'tx_bytes', label: '发送', numeric: true },
+  { key: 'rx_bytes', label: '接收', numeric: true },
+] as const
+
+const destinationSources: Record<string, string> = {
+  tls_sni: 'TLS SNI',
+  http_connect: 'HTTP CONNECT',
+  http_host: 'HTTP Host',
+}
 
 export function PeersView() {
   const [since, setSince] = useState('3600')
   const [top, setTop] = useState('20')
-  const [pid, setPid] = useState('')
+  const [processFilter, setProcessFilter] = useState('')
+  const latestRequest = useRef(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<unknown>(null)
   const [rows, setRows] = useState<PeerRow[]>([])
+  const [sort, setSort] = useState<
+    TableSort<(typeof peerColumns)[number]['key'] | 'total_bytes'>
+  >({
+    key: 'total_bytes',
+    direction: 'descending',
+  })
 
   const load = () => {
+    const request = ++latestRequest.current
+    const filter = processFilter.trim()
+    const isPid = /^\d+$/.test(filter)
     setError(null)
     procnetApi
       .peers({
         since: Number(since),
         top: Number(top),
-        pid: pid ? Number(pid) : undefined,
+        pidPrefix: isPid ? filter : undefined,
+        name: isPid ? undefined : filter,
       })
       .then((r) => {
+        if (request !== latestRequest.current) return
         setRows(r.rows)
         setLoading(false)
       })
       .catch((e) => {
+        if (request !== latestRequest.current) return
         setError(e)
         setLoading(false)
       })
   }
 
-  usePolling(load, 10_000, true, [since, top, pid])
+  usePolling(load, 10_000, true, [since, top, processFilter])
+
+  const [lookups, setLookups] = useState(new Map<string, AsnRow>())
+  const lookupInProgress = useRef(false)
+  const retryAfter = useRef(new Map<string, number>())
+
+  useEffect(() => {
+    if (lookupInProgress.current) return
+    const now = Date.now()
+    for (const [ip, deadline] of retryAfter.current) {
+      if (deadline <= now) retryAfter.current.delete(ip)
+    }
+    const ips = [
+      ...new Set(
+        rows.flatMap(({ ip, asn }) =>
+          ip &&
+          !asn &&
+          !lookups.has(ip.toLowerCase()) &&
+          !retryAfter.current.has(ip.toLowerCase())
+            ? [ip.toLowerCase()]
+            : []
+        )
+      ),
+    ].slice(0, 50)
+    if (!ips.length) return
+
+    lookupInProgress.current = true
+    for (const ip of ips) retryAfter.current.set(ip, now + 60_000)
+    void procnetApi
+      .asn(ips.join(','))
+      .then(({ rows: results }) => {
+        setLookups((previous) => {
+          const next = new Map(previous)
+          for (const result of results) {
+            if (result.asn || result.private) next.set(result.ip, result)
+          }
+          return new Map([...next].slice(-500))
+        })
+      })
+      .catch(() => {
+        // Keep traffic visible and back off before retrying the lookup.
+      })
+      .finally(() => {
+        lookupInProgress.current = false
+      })
+  }, [rows, lookups])
+
+  const sortedRows =
+    sort.key === 'total_bytes'
+      ? rows
+      : sortRows(
+          rows,
+          (row) => {
+            if (sort.key === 'asn')
+              return (row.asn ?? lookups.get(row.ip?.toLowerCase())?.asn)?.asn
+            return row[sort.key]
+          },
+          sort.direction
+        )
 
   return (
     <>
       <PageHeader
         title='进程 × 对端'
-        desc='窗口内 进程×(目的IP:端口) top N，ASN 来自本地缓存（不外发）'
+        desc='按进程、socket 对端和观测到的访问目标统计流量。通过代理时，socket 对端显示代理地址。'
         onRefresh={load}
         refreshing={loading}
       />
@@ -76,9 +163,10 @@ export function PeersView() {
         </select>
         <Input
           className='w-40'
-          placeholder='按 PID 过滤（可选）'
-          value={pid}
-          onChange={(e) => setPid(e.target.value.replace(/\D/g, ''))}
+          aria-label='按 PID 或进程名筛选'
+          placeholder='PID 或进程名'
+          value={processFilter}
+          onChange={(e) => setProcessFilter(e.target.value)}
         />
       </div>
 
@@ -100,46 +188,103 @@ export function PeersView() {
             </div>
           ) : rows.length === 0 ? (
             <p className='py-8 text-center text-sm text-muted-foreground'>
-              该窗口无对端数据（peer_traffic 表为空——先跑 procnet log）。
+              {processFilter.trim()
+                ? '没有匹配的对端数据。'
+                : '该时间窗口内没有对端数据。'}
             </p>
           ) : (
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>PID</TableHead>
-                  <TableHead>进程</TableHead>
-                  <TableHead>对端</TableHead>
-                  <TableHead>ASN</TableHead>
-                  <TableHead className='text-right'>发送</TableHead>
-                  <TableHead className='text-right'>接收</TableHead>
+                  {peerColumns.map((column) => (
+                    <SortableHead
+                      key={column.key}
+                      column={column.key}
+                      sort={sort}
+                      onSort={setSort}
+                      numeric={'numeric' in column && column.numeric}
+                      title={'title' in column ? column.title : undefined}
+                    >
+                      {column.label}
+                    </SortableHead>
+                  ))}
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {rows.map((r) => (
-                  <TableRow key={`${r.pid}-${r.peer}`}>
-                    <TableCell className='font-mono text-xs text-muted-foreground'>
-                      {r.pid}
-                    </TableCell>
-                    <TableCell className='font-medium'>{r.comm}</TableCell>
-                    <TableCell>
-                      <span className='font-mono text-xs'>{r.peer}</span>
-                    </TableCell>
-                    <TableCell>
-                      {r.asn ? (
-                        <Badge variant='secondary' className='gap-1 font-mono text-xs'>
-                          <Globe className='h-3 w-3' />
-                          {r.asn.asn} {r.asn.cc}
-                        </Badge>
-                      ) : (
-                        <span className='text-xs text-muted-foreground'>
-                          {r.ip ? '未缓存' : '-'}
-                        </span>
-                      )}
-                    </TableCell>
-                    <TableCell className='text-right font-mono'>{r.tx_human}</TableCell>
-                    <TableCell className='text-right font-mono'>{r.rx_human}</TableCell>
-                  </TableRow>
-                ))}
+                {sortedRows.map((r) => {
+                  const lookup = lookups.get(r.ip?.toLowerCase())
+                  const asn = r.asn ?? lookup?.asn
+                  return (
+                    <TableRow
+                      key={JSON.stringify([
+                        r.pid,
+                        r.comm,
+                        r.peer,
+                        r.protocol,
+                        r.domain,
+                        r.target_ip,
+                        r.destination_source,
+                      ])}
+                    >
+                      <TableCell className='font-mono text-xs text-muted-foreground'>
+                        {r.pid}
+                      </TableCell>
+                      <TableCell className='font-medium'>{r.comm}</TableCell>
+                      <TableCell>
+                        <span className='font-mono text-xs'>{r.peer}</span>
+                      </TableCell>
+                      <TableCell className='font-mono text-xs'>
+                        {r.protocol ?? '未知'}
+                      </TableCell>
+                      <TableCell
+                        title={
+                          r.domain
+                            ? destinationSources[r.destination_source ?? '']
+                            : undefined
+                        }
+                      >
+                        {r.domain ? (
+                          <span className='font-mono text-xs'>{r.domain}</span>
+                        ) : (
+                          <span className='text-xs text-muted-foreground'>
+                            {r.target_ip ? '—' : '未知'}
+                          </span>
+                        )}
+                      </TableCell>
+                      <TableCell
+                        className='font-mono text-xs'
+                        title={
+                          r.target_ip
+                            ? destinationSources[r.destination_source ?? '']
+                            : undefined
+                        }
+                      >
+                        {r.target_ip ?? '—'}
+                      </TableCell>
+                      <TableCell>
+                        {asn ? (
+                          <Badge
+                            variant='secondary'
+                            className='gap-1 font-mono text-xs'
+                          >
+                            <Globe className='h-3 w-3' />
+                            {asn.asn} {asn.cc}
+                          </Badge>
+                        ) : (
+                          <span className='text-xs text-muted-foreground'>
+                            {r.ip && !lookup?.private ? '暂无 ASN' : '—'}
+                          </span>
+                        )}
+                      </TableCell>
+                      <TableCell className='text-right font-mono'>
+                        {r.tx_human}
+                      </TableCell>
+                      <TableCell className='text-right font-mono'>
+                        {r.rx_human}
+                      </TableCell>
+                    </TableRow>
+                  )
+                })}
               </TableBody>
             </Table>
           )}

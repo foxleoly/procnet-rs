@@ -40,9 +40,14 @@
     ./procnet config set <源> <key>   # 保存 ipinfo/iplocate/ipip/ipfo 的 API key
     ./procnet config list|rm <源>|test <源>
     sudo ./procnet log [间隔秒] [持续秒]  # 周期采集 eBPF 增量并写入 SQLite
+    sudo ./procnet daemon install       # 安装并启动 systemd 常驻采集服务
+    ./procnet daemon status             # 查看服务状态（无需 sudo）
+    sudo ./procnet daemon uninstall     # 停止并移除服务
     ./procnet query [--pid N] [--last N] [--by peer|total] [--top N]
 
-输出列：PID COMM DST TX RX ASN/归属。
+输出列包含 PID、进程、socket 对端、收发流量、ASN 和访问目标。
+
+Linux 的 `procnet log` 和 `procnet peers` 通过 cgroup v2 上的 eBPF 读取新建 TCP 连接的起始数据，使用内核 BTF 将握手与 socket 流量关联。可识别 TLS SNI、HTTP `Host` 和 HTTP `CONNECT` 目标。使用代理时，socket 对端仍是代理地址。`CONNECT` 显式指定 IP 时单独显示该请求目标 IP。由代理解析域名时，客户端看不到代理最终连接的 IP。历史记录、QUIC 和使用 ECH 的 TLS 等无可见域名的流量显示未知。握手数据保留在有上限的采集缓冲区中，SQLite 只记录识别出的目标及来源。
 
 ## ASN / IP 信息查询
 
@@ -84,7 +89,16 @@ macOS 后端位于 `mac/`（二进制 `procnet-mac`），复用 `core/` 的格�
     ./target/release/procnet-mac snap 5     # 每进程流量
     ./target/release/procnet-mac peers 5    # 每进程 × 对端 + ASN
     ./target/release/procnet-mac watch      # 周期增量
+    ./target/release/procnet-mac query [--pid N] [--last N] [--by peer|total] [--top N]
     ./target/release/procnet-mac asn 1.1.1.1
+
+macOS 登录用户服务安装（不要使用 sudo）：
+
+    ./target/release/procnet-mac daemon install
+    ./target/release/procnet-mac daemon status
+    ./target/release/procnet-mac daemon uninstall
+
+Linux 服务模板位于 `deploy/systemd/`。安装需要 sudo，通过 `SUDO_USER` 将数据库放在调用者的配置目录。macOS 使用 `deploy/launchd/` 下的模板安装登录时启动的 LaunchAgent，用 `nettop` 采集进程及对端流量并写入 SQLite，在 TCP 8787 提供带 token 鉴权的 API。在 Web GUI 的 **Add host** 输入 Mac 地址和 `procnet-mac token show` 的输出。访问域名由 Linux eBPF 采集器提供。
 
 与 Linux 版的差异：
 

@@ -12,3 +12,7 @@ anyhow = "1"
 rusqlite = { workspace = true }
 dirs = { workspace = true }
 toml = { workspace = true }
+libc = "0.2"
+tempfile = "3"
+subtle = "2"
+tiny_http = "0.12"

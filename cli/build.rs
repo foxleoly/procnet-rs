@@ -25,6 +25,6 @@ fn main() {
     if !status.success() {
         panic!("eBPF 构建失败");
     }
-    println!("cargo:rerun-if-changed=../ebpf/src/main.rs");
+    println!("cargo:rerun-if-changed=../ebpf/src");
     println!("cargo:rerun-if-changed=../types/src/lib.rs");
 }

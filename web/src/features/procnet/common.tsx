@@ -1,6 +1,6 @@
 // procnet 视图公共件：页头（刷新/自动刷新）、错误横幅、窗口选择器。
 
-import { useEffect, useRef } from 'react'
+import { useEffect, useEffectEvent, type ReactNode } from 'react'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import {
   Select,
@@ -19,27 +19,37 @@ export function PageHeader({
   desc,
   onRefresh,
   refreshing,
+  refreshOptions,
 }: {
   title: string
   desc?: string
   onRefresh?: () => void
   refreshing?: boolean
+  refreshOptions?: ReactNode
 }) {
   return (
-    <div className='mb-4 flex items-center justify-between'>
+    <div className='mb-4 flex flex-wrap items-center justify-between gap-2'>
       <div>
         <h1 className='text-2xl font-bold tracking-tight'>{title}</h1>
         {desc && <p className='text-sm text-muted-foreground'>{desc}</p>}
       </div>
       {onRefresh && (
-        <Button variant='outline' size='sm' onClick={onRefresh} disabled={refreshing}>
-          {refreshing ? (
-            <Loader2 className='h-4 w-4 animate-spin' />
-          ) : (
-            <RefreshCw className='h-4 w-4' />
-          )}
-          刷新
-        </Button>
+        <div className='flex items-center gap-2'>
+          <Button
+            variant='outline'
+            size='sm'
+            onClick={onRefresh}
+            disabled={refreshing}
+          >
+            {refreshing ? (
+              <Loader2 className='h-4 w-4 animate-spin' />
+            ) : (
+              <RefreshCw className='h-4 w-4' />
+            )}
+            刷新
+          </Button>
+          {refreshOptions}
+        </div>
       )}
     </div>
   )
@@ -121,7 +131,7 @@ export function WindowSelect({
 
 /**
  * 轮询 hook：enabled 时每 ms 毫秒执行一次 fn；deps 变化时立即重取一次
- * （fn 用 ref 持有最新闭包，避免 interval 里拿旧参数）。
+ * 每次执行使用最新提交的回调。
  */
 export function usePolling(
   fn: () => void,
@@ -129,15 +139,14 @@ export function usePolling(
   enabled: boolean,
   deps: readonly unknown[] = [],
 ) {
-  const fnRef = useRef(fn)
-  fnRef.current = fn
+  const run = useEffectEvent(fn)
   useEffect(() => {
-    fnRef.current()
+    run()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps)
   useEffect(() => {
     if (!enabled) return
-    const id = setInterval(() => fnRef.current(), ms)
+    const id = setInterval(() => run(), ms)
     return () => clearInterval(id)
   }, [ms, enabled])
 }
