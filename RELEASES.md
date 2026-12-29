@@ -10,3 +10,4 @@ CI 每次 push main 出一个 `build-<run_number>` release（3 产物：linux x8
 | release | commit | 日期 (UTC) | 备注 |
 |---|---|---|---|
 | build-20 | `5e83009` | 2026-12-29 | 首个 self-hosted runner 全绿 run；交叉工具链 step 幂等化 |
+| build-21 | `5c9f943` | 2026-12-29 | 自动记账（CI 追加） |
