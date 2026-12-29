@@ -48,18 +48,17 @@ jobs:
         run: |
           curl -sL https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
             -o /tmp/bpf-linker.tar.zst
-          # 解包到 ~/.local/bin（zstd 压缩，用 tar --zstd 或 zstd -d）
-          if command -v zstd >/dev/null 2>&1; then
-            zstd -d -f -q /tmp/bpf-linker.tar.zst -o /tmp/bpf-linker.tar
+          # 已经装了就直接过；否则 zstd 解包 + 装到 ~/.local/bin 并软链进 /usr/local/bin
+          if command -v bpf-linker >/dev/null 2>&1; then
+            echo "bpf-linker already installed: $(bpf-linker --version)"
           else
-            sudo apt-get install -y zstd || true
             zstd -d -f -q /tmp/bpf-linker.tar.zst -o /tmp/bpf-linker.tar
+            mkdir -p ~/.local/bin
+            tar -xf /tmp/bpf-linker.tar -C ~/.local/bin
+            chmod +x ~/.local/bin/bpf-linker
+            # 建软链进 /usr/local/bin，后续所有 step 的 PATH 直接能用
+            ln -sf ~/.local/bin/bpf-linker /usr/local/bin/bpf-linker
           fi
-          mkdir -p ~/.local/bin
-          tar -xf /tmp/bpf-linker.tar -C ~/.local/bin
-          chmod +x ~/.local/bin/bpf-linker
-          # 建软链进 /usr/local/bin，后续所有 step 的 PATH 直接能用
-          sudo ln -sf ~/.local/bin/bpf-linker /usr/local/bin/bpf-linker
           bpf-linker --version
 
       - name: Install cross toolchain (aarch64)
