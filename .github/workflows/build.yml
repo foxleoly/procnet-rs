@@ -3,6 +3,8 @@ name: build
 on:
   push:
     branches: [main]
+    # CI 的 release 记账 commit 只改 RELEASES.md，不触发新 run（防死循环）
+    paths-ignore: [RELEASES.md]
   pull_request:
   workflow_dispatch:
 
@@ -132,6 +134,8 @@ jobs:
     needs: [linux]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -153,6 +157,18 @@ jobs:
 
           # 同名 tag 已存在（重跑）时覆盖更新，避免 409
           overwrite: true
+      - name: Track release in RELEASES.md
+        # 追加一行（build-N ↔ commit），提交回 main。GITHUB_TOKEN（contents: write）推送；
+        # 该 commit 只改 RELEASES.md，被 paths-ignore 挡住，不会再触发 run。
+        run: |
+          sha=$(git rev-parse --short=7 HEAD)
+          printf '| build-%s | `%s` | %s | 自动记账（CI 追加） |\n' \
+            "$GITHUB_RUN_NUMBER" "$sha" "$(date -u +%F)" >> RELEASES.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add RELEASES.md
+          git commit -m "chore: track build-${GITHUB_RUN_NUMBER} in RELEASES.md"
+          git push
 
   # mac 产物单独附到同一 release tag（mac runner 出得来就附，出不来不拖死 linux release）
   mac-release:
