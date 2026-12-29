@@ -164,7 +164,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: procnet-mac-x86_64
+          name: procnet-mac-aarch64
           path: dist
 
       - name: Collect
