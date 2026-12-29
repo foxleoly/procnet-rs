@@ -1,0 +1,10 @@
+[package]
+name = "procnet-types"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aya = { version = "0.16", optional = true }
+
+[features]
+pod = ["dep:aya"]

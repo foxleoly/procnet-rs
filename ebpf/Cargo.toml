@@ -1,0 +1,10 @@
+[package]
+name = "procnet-ebpf"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+aya-ebpf = "0.3"
+procnet-types = { path = "../types" }

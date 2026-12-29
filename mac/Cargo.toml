@@ -1,0 +1,12 @@
+[[bin]]
+name = "procnet-mac"
+path = "src/main.rs"
+
+[package]
+name = "procnet-mac"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+procnet-core = { path = "../core" }
+anyhow = "1"
