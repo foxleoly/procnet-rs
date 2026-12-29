@@ -64,6 +64,12 @@ jobs:
       - name: Install cross toolchain (aarch64)
         if: matrix.arch == 'aarch64'
         run: |
+          # 幂等：self-hosted box（162）已预装交叉工具链就直接过；
+          # 干净机器才走 sudo apt-get（162 的 sudo 要密码，CI 非交互会挂）。
+          if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+            aarch64-linux-gnu-gcc --version | head -1
+            exit 0
+          fi
           sudo apt-get update
           # gcc + binutils 交叉；libc6-dev-arm64-cross 提供 aarch64 glibc 头/crt，
           # C 依赖（libsqlite3-sys bundled 的 sqlite3.c、aws-lc-sys）需要它才能交叉编译。
