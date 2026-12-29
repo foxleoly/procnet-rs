@@ -101,7 +101,8 @@ jobs:
     # 公共 macos-latest(ARM) 池排队常超时被 cancel。先用 macos-13(Intel x86)
     # 保证 release 能出产物；M 系列 Mac 用户用 Rosetta 跑 x86_64 二进制。
     # 长期方案：Mac 装 self-hosted runner，改 runs-on: [self-hosted, mac]。
-    runs-on: macos-13
+    # self-hosted M4 runner（192.168.145.244 上的 mac-m4，label: macos-arm64，原生 arm64 产物）
+    runs-on: [self-hosted, macos, arm64]
     steps:
       - uses: actions/checkout@v4
 
@@ -113,15 +114,15 @@ jobs:
 
       - name: Package
         run: |
-          mkdir -p dist/procnet-mac-x86_64
-          cp target/release/procnet-mac dist/procnet-mac-x86_64/
-          cd dist/procnet-mac-x86_64
-          tar czf ../../procnet-mac-x86_64.tar.gz procnet-mac
+          mkdir -p dist/procnet-mac-aarch64
+          cp target/release/procnet-mac dist/procnet-mac-aarch64/
+          cd dist/procnet-mac-aarch64
+          tar czf ../../procnet-mac-aarch64.tar.gz procnet-mac
 
       - uses: actions/upload-artifact@v4
         with:
-          name: procnet-mac-x86_64
-          path: procnet-mac-x86_64.tar.gz
+          name: procnet-mac-aarch64
+          path: procnet-mac-aarch64.tar.gz
 
   # 聚合 3 个产物 → release tag
   release:
