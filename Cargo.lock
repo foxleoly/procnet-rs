@@ -536,6 +536,7 @@ dependencies = [
  "libc",
  "procnet-core",
  "procnet-types",
+ "tempfile",
 ]
 
 [[package]]
@@ -546,7 +547,6 @@ dependencies = [
  "dirs",
  "flate2",
  "libc",
- "procnet-types",
  "rusqlite",
  "semver",
  "serde",

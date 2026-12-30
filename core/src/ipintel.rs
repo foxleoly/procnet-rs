@@ -16,6 +16,57 @@ use crate::{
     fmt::is_private,
 };
 
+pub fn run_asn(ips: &[String]) -> Result<()> {
+    print_lookup(ips, false);
+    Ok(())
+}
+
+pub fn run_whois(ips: &[String]) -> Result<()> {
+    print_lookup(ips, true);
+    Ok(())
+}
+
+fn print_lookup(ips: &[String], whois: bool) {
+    let mut local = Vec::new();
+    let mut public = Vec::new();
+    for input in ips {
+        let ip = input.trim().to_lowercase();
+        if matches!(ip.as_str(), "0.0.0.0" | "::") || (whois && ip.is_empty()) {
+            local.push((input, "未连接"));
+            continue;
+        }
+        let mapped = ip.strip_prefix("::ffff:").filter(|v4| !v4.contains(':'));
+        if is_private(mapped.unwrap_or(&ip)) {
+            local.push((input, "内网/保留"));
+        } else {
+            public.push(mapped.map(str::to_owned).unwrap_or(ip));
+        }
+    }
+    if !whois {
+        for (ip, cell) in &local {
+            println!("{:<20} {:<34}  [-]", ip, cell);
+        }
+    }
+    let (info, sources) = resolve_with_source(&public);
+    for ip in &public {
+        let cell = info.get(ip).and_then(Option::as_ref).map_or_else(|| "-".into(), AsnInfo::display);
+        let source = sources.get(ip).map_or("-", String::as_str);
+        if whois {
+            println!("{:<20} {:<36}  [来源: {source}]", ip, cell);
+        } else {
+            println!("{:<20} {:<34}  [{source}]", ip, cell);
+        }
+    }
+    if whois {
+        for (ip, cell) in local {
+            println!("{:<20} {:<36}  [本地: {cell}]", ip, cell);
+        }
+    } else if !public.is_empty() {
+        println!();
+        println!("# IP 归属: 本地缓存 → ip-api.com → 兜底源（私网地址不查询）");
+    }
+}
+
 /// 解析一组 IP（调用方应已剔除私网/空地址）。
 pub fn resolve(ips: &[String]) -> HashMap<String, Option<AsnInfo>> {
     resolve_with_source(ips).0
@@ -40,92 +91,74 @@ fn resolve_inner(
     ips: &[String],
     deadline: Option<Instant>,
 ) -> (HashMap<String, Option<AsnInfo>>, HashMap<String, String>) {
-    let mut out: HashMap<String, Option<AsnInfo>> = HashMap::new();
-    let mut src: HashMap<String, String> = HashMap::new();
     if ips.is_empty() {
-        return (out, src);
+        return (HashMap::new(), HashMap::new());
     }
-
-    // ① 本地缓存（含过期项——回退用）
-    let mut conn_opt: Option<Connection> = match db::open() {
+    let conn = match db::open() {
         Ok(c) => Some(c),
         Err(e) => {
             eprintln!("[ipintel] 打开 SQLite 失败（{e}），仅走在线源");
             None
         }
     };
-    let mut need: Vec<String> = Vec::new();
-    match &conn_opt {
-        Some(conn) => {
-            match db::get_asn(conn, ips) {
-                Ok(cached) => {
-                    for (ip, hit, source, _fetched, stale) in cached {
-                        match hit {
-                            // 未命中 → 在线查
-                            None => need.push(ip),
-                            // 命中但未过期 → 直接用
-                            Some(info) if !stale => {
-                                out.insert(ip.clone(), Some(info.clone()));
-                                src.insert(ip, format!("local({source})"));
-                            }
-                            // 命中但过期 → 先用旧值 + 标 stale，同时进 need 在线刷新
-                            Some(info) => {
-                                out.insert(ip.clone(), Some(info.clone()));
-                                src.insert(ip.clone(), "local(stale)".to_string());
-                                need.push(ip);
-                            }
-                        }
-                    }
+    resolve_cached(ips, conn.as_ref(), deadline, |need, info, sources| {
+        let cfg = config::load().unwrap_or_default();
+        online_only(need, info, sources, &cfg, deadline);
+    })
+}
+
+fn resolve_cached(
+    ips: &[String],
+    conn: Option<&Connection>,
+    deadline: Option<Instant>,
+    lookup: impl FnOnce(&[String], &mut HashMap<String, Option<AsnInfo>>, &mut HashMap<String, String>),
+) -> (HashMap<String, Option<AsnInfo>>, HashMap<String, String>) {
+    let mut out = HashMap::new();
+    let mut sources = HashMap::new();
+    let mut need = Vec::new();
+    match conn.map(|conn| db::get_asn(conn, ips)) {
+        Some(Ok(cached)) => {
+            for (ip, hit, source, _, stale) in cached {
+                if hit.is_none() || stale {
+                    need.push(ip.clone());
                 }
-                Err(e) => {
-                    // 缓存读取失败不能掐掉整条 fallback 链：全部走在线
-                    eprintln!("[ipintel] 读缓存失败（{e}），全部走在线源");
-                    need = ips.to_vec();
+                if let Some(info) = hit {
+                    let source = if stale { "local(stale)".into() } else { format!("local({source})") };
+                    sources.insert(ip.clone(), source);
+                    out.insert(ip, Some(info));
                 }
             }
         }
-        None => need = ips.to_vec(),
+        Some(Err(err)) => {
+            eprintln!("[ipintel] 读缓存失败（{err}），全部走在线源");
+            need.extend_from_slice(ips);
+        }
+        None => need.extend_from_slice(ips),
+    }
+    if need.is_empty() {
+        return (out, sources);
     }
 
-    // ②③ 在线源补齐
-    if !need.is_empty() {
-        let cfg = config::load().unwrap_or_default();
-        online_only(&need, &mut out, &mut src, &cfg, deadline);
-    }
-
-    // 写回库（仅在线源新解析成功的；同时刷新掉 stale 标记）
-    if let Some(conn) = &mut conn_opt {
-        for (ip, info) in &out {
+    // Keep stale entries out of the online results so a miss can reach later providers.
+    let mut online = HashMap::new();
+    let mut online_sources = HashMap::new();
+    lookup(&need, &mut online, &mut online_sources);
+    if let Some(conn) = conn {
+        for (ip, info) in &online {
             if let Some(end) = deadline {
                 let remaining = end.saturating_duration_since(Instant::now());
                 if remaining.is_zero() || conn.busy_timeout(remaining.min(Duration::from_secs(5))).is_err() {
                     break;
                 }
             }
-            if let Some(info) = info {
-                let s = src.get(ip).cloned().unwrap_or_else(|| "ip-api".into());
-                let clean: String = s
-                    .split('(')
-                    .next()
-                    .unwrap_or(&s)
-                    .chars()
-                    .filter(|c| *c != ' ')
-                    .collect();
-                if clean.starts_with("local") {
-                    // 本地（含 stale）命中：stale 的已被在线刷新过（在线结果在 out 里覆盖），
-                    // 未过期则不重复写；stale 且在线没覆盖到的仍保留旧值
-                    if !need.contains(ip) || clean.starts_with("local(") && clean != "local(stale)" {
-                        continue;
-                    }
-                } else {
-                    // 在线源解析成功 → 更新缓存 + 清掉 stale 标记
-                    src.insert(ip.clone(), clean.clone());
-                }
-                let _ = db::put_asn(conn, ip, info, &clean);
+            if let (Some(info), Some(source)) = (info, online_sources.get(ip)) {
+                let _ = db::put_asn(conn, ip, info, source);
             }
         }
     }
-    (out, src)
+    out.extend(online);
+    sources.extend(online_sources);
+    (out, sources)
 }
 
 /// ②③ 在线源降级链
@@ -143,7 +176,7 @@ fn online_only(
     }
 
     // 有 key 的源先走批量（iplocate 批量）
-    if has_key_local(cfg, "iplocate") {
+    if config::has_key(cfg, "iplocate") {
         let Some(agent) = online_agent(deadline, Duration::from_secs(10)) else {
             return;
         };
@@ -194,8 +227,107 @@ fn online_agent(deadline: Option<Instant>, cap: Duration) -> Option<ureq::Agent>
 }
 
 #[cfg(test)]
-mod deadline_tests {
-    use super::{online_agent, Duration, Instant};
+#[allow(clippy::items_after_test_module)]
+mod tests {
+    use super::{online_agent, parse_ip_api_batch, parse_ripe_response, resolve_cached, AsnInfo, Duration, Instant};
+    use crate::db;
+    use rusqlite::Connection;
+    use serde_json::json;
+
+    #[test]
+    fn stale_fallback_keeps_its_age_until_a_provider_succeeds() -> anyhow::Result<()> {
+        let conn = Connection::open_in_memory()?;
+        db::create_tables(&conn)?;
+        let ip = "1.1.1.1".to_string();
+        let addresses = std::slice::from_ref(&ip);
+        let old = AsnInfo { asn: "AS1".into(), org: "old".into(), cc: "US".into() };
+        let latest = AsnInfo { asn: "AS2".into(), org: "new".into(), cc: "US".into() };
+        for fetched in [0, 1, 1_700_000_000] {
+            db::put_asn(&conn, &ip, &old, "ip-api")?;
+            conn.execute("UPDATE asn_cache SET fetched = ?1", [fetched])?;
+            let attempt = |succeeds| resolve_cached(addresses, Some(&conn), None, |pending, online, sources| {
+                assert_eq!(pending, addresses);
+                assert!(!online.contains_key(&ip));
+                if succeeds {
+                    online.insert(ip.clone(), Some(latest.clone()));
+                    sources.insert(ip.clone(), "ripe".into());
+                }
+            });
+            let (result, sources) = attempt(false);
+            assert_eq!(result[&ip].as_ref(), Some(&old));
+            assert_eq!(sources[&ip], "local(stale)");
+            assert_eq!(db::get_asn(&conn, addresses)?[0], (ip.clone(), Some(old.clone()), "ip-api".into(), fetched, true));
+            let (result, sources) = attempt(true);
+            assert_eq!(result[&ip].as_ref(), Some(&latest));
+            assert_eq!(sources[&ip], "ripe");
+            let (result, sources) = resolve_cached(addresses, Some(&conn), None, |_, _, _| {
+                panic!("fresh cache should skip online lookup");
+            });
+            assert_eq!(result[&ip].as_ref(), Some(&latest));
+            assert_eq!(sources[&ip], "local(ripe)");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn provider_response_properties_match_success_and_asn() -> anyhow::Result<()> {
+        for status in [Some("success"), Some("fail"), None] {
+            for asn in [Some("AS15169 Fixture"), Some(""), None] {
+                let mut row = json!({ "query": "8.8.8.8", "as": asn, "countryCode": "US" });
+                if let Some(status) = status {
+                    row["status"] = json!(status);
+                }
+                let rows = parse_ip_api_batch(&json!([row]).to_string())?;
+                let expected = status != Some("fail") && asn.is_some_and(|value| !value.is_empty());
+                assert_eq!(rows.len(), usize::from(expected));
+                if expected {
+                    assert_eq!(rows[0].as_raw, asn.unwrap());
+                }
+            }
+        }
+        for asn in [1, 15169, u32::MAX] {
+            let asn = asn.to_string();
+            for value in [json!(asn), json!({ "as": asn })] {
+                let body = json!({ "status": "ok", "data": { "asns": [value] } });
+                assert_eq!(parse_ripe_response(&body).unwrap().asn, format!("AS{asn}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cache_persistence_obeys_remaining_api_deadline_when_sqlite_is_locked() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("lookup.db");
+        let conn = Connection::open(&path)?;
+        db::create_tables(&conn)?;
+        let ip = "1.1.1.1".to_string();
+        let source = ip.clone();
+        let latest = AsnInfo { asn: "AS1".into(), org: "fixture".into(), cc: "US".into() };
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
+        let handle = std::thread::spawn(move || -> anyhow::Result<()> {
+            let locker = Connection::open(path)?;
+            db::create_tables(&locker)?;
+            locker.execute_batch("BEGIN IMMEDIATE")?;
+            ready_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            drop(locker);
+            Ok(())
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2))?;
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(40);
+        let (rows, sources) = resolve_cached(std::slice::from_ref(&ip), Some(&conn), Some(deadline), |_, found, names| {
+            found.insert(ip.clone(), Some(latest.clone()));
+            names.insert(ip.clone(), "fixture".into());
+        });
+        assert_eq!(rows[&ip].as_ref(), Some(&latest));
+        assert_eq!(sources[&ip], "fixture");
+        assert!(start.elapsed() < Duration::from_millis(150), "waited {:?}", start.elapsed());
+        handle.join().unwrap()?;
+        assert!(db::get_asn(&conn, &[source])?[0].1.is_none());
+        Ok(())
+    }
 
     #[test]
     fn expired_deadline_does_not_start_an_online_request() {
@@ -210,10 +342,6 @@ mod deadline_tests {
         assert!(timeouts.global.unwrap() <= budget);
         assert!(timeouts.resolve.unwrap() <= budget);
     }
-}
-
-fn has_key_local(cfg: &Config, s: &str) -> bool {
-    config::has_key(cfg, s)
 }
 
 fn single_query(agent: &ureq::Agent, cfg: &Config, source: &str, ip: &str) -> Option<AsnInfo> {
@@ -297,7 +425,11 @@ fn api_batch(agent: &ureq::Agent, ips: &[String]) -> Result<Vec<IpApiRow>> {
         .header("Content-Type", "application/json")
         .send(body)?;
     let text = resp.body_mut().read_to_string()?;
-    let resp_list: Vec<IpApiResp> = serde_json::from_str(&text)?;
+    parse_ip_api_batch(&text)
+}
+
+fn parse_ip_api_batch(text: &str) -> Result<Vec<IpApiRow>> {
+    let resp_list: Vec<IpApiResp> = serde_json::from_str(text)?;
     Ok(resp_list
         .into_iter()
         // 只信真正带归属字段的响应：status 成功且 as 非空。
@@ -463,7 +595,10 @@ fn single_ripe(agent: &ureq::Agent, ip: &str) -> Option<AsnInfo> {
         "https://stat.ripe.net/data/network-info/data.json?resource={ip}"
     );
     let text = fetch(agent, &url, None)?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    parse_ripe_response(&serde_json::from_str(&text).ok()?)
+}
+
+fn parse_ripe_response(v: &serde_json::Value) -> Option<AsnInfo> {
     if v.get("status").and_then(|s| s.as_str()) != Some("ok") {
         return None;
     }
@@ -586,19 +721,4 @@ fn fetch(agent: &ureq::Agent, url: &str, hdr: Option<(&str, &str)>) -> Option<St
     }
     let mut resp = req.call().ok()?;
     resp.body_mut().read_to_string().ok()
-}
-
-// 兼容旧接口
-pub fn resolve_batch(ips: &[String]) -> HashMap<String, Option<AsnInfo>> {
-    resolve(ips)
-}
-
-/// 私网地址永远不查
-pub fn is_private_addr(ip: &str) -> bool {
-    is_private(ip)
-}
-
-pub fn validate_ip(ip: &str) -> bool {
-    use std::str::FromStr;
-    std::net::IpAddr::from_str(ip).is_ok()
 }

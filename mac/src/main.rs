@@ -12,6 +12,7 @@
 mod nettop;
 
 use anyhow::{Result, bail};
+use procnet_core::command::{config_command, parse_secs};
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -50,61 +51,15 @@ fn main() -> Result<()> {
             if args.len() < 2 {
                 bail!("用法: procnet-mac asn <ip>...");
             }
-            run_asn(&args[1..])
+            procnet_core::ipintel::run_asn(&args[1..])
         }
         "whois" => {
             if args.len() < 2 {
                 bail!("用法: procnet-mac whois <ip>...");
             }
-            run_whois(&args[1..])
+            procnet_core::ipintel::run_whois(&args[1..])
         }
-        "config" => {
-            let sub = args.get(1).map(|s| s.as_str()).unwrap_or("list");
-            match sub {
-                "set" => {
-                    if args.len() < 4 {
-                        bail!("用法: procnet-mac config set <源> <key>");
-                    }
-                    procnet_core::config::set(&args[2], &args[3])?;
-                    println!("已写入: {}={}", args[2], procnet_core::config::mask(&args[3]));
-                }
-                "rm" => {
-                    if args.len() < 3 {
-                        bail!("用法: procnet-mac config rm <源>");
-                    }
-                    procnet_core::config::rm(&args[2])?;
-                    println!("已删除: {}", args[2]);
-                }
-                "list" => {
-                    let cfg = procnet_core::config::load()?;
-                    let d = procnet_core::config::describe(&cfg);
-                    if d.is_empty() {
-                        println!("（未配置任何源的 key）");
-                    } else {
-                        for (s, k) in d {
-                            println!("{:<10} {}", s, k.unwrap_or_default());
-                        }
-                    }
-                }
-                "test" => {
-                    if args.len() < 3 {
-                        bail!("用法: procnet-mac config test <源>");
-                    }
-                    let cfg = procnet_core::config::load()?;
-                    if !procnet_core::config::has_key(&cfg, &args[2]) {
-                        bail!("{} 未配置 key", args[2]);
-                    }
-                    let ip = "8.8.8.8".to_string();
-                    let (m, s) = procnet_core::ipintel::resolve_with_source(std::slice::from_ref(&ip));
-                    match m.get(&ip) {
-                        Some(Some(info)) => println!("{} OK → {} （来源: {}）", args[2], info.display(), s.get(&ip).unwrap_or(&"-".into())),
-                        _ => bail!("{} 查询 8.8.8.8 失败", args[2]),
-                    }
-                }
-                other => bail!("config 子命令: set/rm/list/test（得到: {other}）"),
-            }
-            Ok(())
-        }
+        "config" => config_command("procnet-mac", &args[1..], test_source),
         "-h" | "--help" | "help" => {
             usage();
             Ok(())
@@ -113,17 +68,21 @@ fn main() -> Result<()> {
     }
 }
 
-fn parse_secs(arg: Option<&String>, default: usize) -> Result<usize> {
-    match arg {
-        None => Ok(default),
-        Some(s) => {
-            let n: usize = s.parse().map_err(|_| anyhow::anyhow!("秒数无效: {s}"))?;
-            if !(1..=3600).contains(&n) {
-                bail!("秒数需在 1..=3600");
-            }
-            Ok(n)
-        }
+fn test_source(source: &str) -> Result<()> {
+    let cfg = procnet_core::config::load()?;
+    if !procnet_core::config::has_key(&cfg, source) {
+        bail!("{source} 未配置 key");
     }
+    let ip = "8.8.8.8".to_string();
+    let (info, sources) = procnet_core::ipintel::resolve_with_source(std::slice::from_ref(&ip));
+    match info.get(&ip) {
+        Some(Some(answer)) => {
+            let found = sources.get(&ip).map_or("-", String::as_str);
+            println!("{source} OK → {} （来源: {found}）", answer.display());
+        }
+        _ => bail!("{source} 查询 8.8.8.8 失败"),
+    }
+    Ok(())
 }
 
 fn usage() {
@@ -140,84 +99,4 @@ fn usage() {
     println!("  procnet-mac asn <ip>...  单次 IP→ASN 查询");
     println!();
     println!("提示: 非 root 只能看到本用户进程；全系统数据用 sudo。");
-}
-
-/// asn 模式：与 Linux 版同一套 core 逻辑
-fn run_asn(ips: &[String]) -> Result<()> {
-    let mut results: Vec<(String, String)> = Vec::new();
-    let mut public: Vec<String> = Vec::new();
-    for ip in ips {
-        let t = ip.trim().to_lowercase();
-        if t == "0.0.0.0" || t == "::" {
-            results.push((ip.clone(), "未连接".to_string()));
-            continue;
-        }
-        let norm = if let Some(v4) = t.strip_prefix("::ffff:") {
-            if !v4.contains(':') {
-                v4.to_string()
-            } else {
-                t.clone()
-            }
-        } else {
-            t.clone()
-        };
-        if procnet_core::fmt::is_private(&norm) {
-            results.push((ip.clone(), "内网/保留".to_string()));
-            continue;
-        }
-        public.push(norm);
-    }
-    let (asn_map, src_map) = procnet_core::ipintel::resolve_with_source(&public);
-    for ip in &public {
-        let cell = match asn_map.get(ip) {
-            Some(Some(info)) => info.display(),
-            _ => "-".to_string(),
-        };
-        results.push((ip.clone(), cell));
-    }
-    for (ip, cell) in &results {
-        let s = src_map.get(ip).map(|s| s.as_str()).unwrap_or("-");
-        println!("{:<20} {:<34}  [{s}]", ip, cell);
-    }
-    if !public.is_empty() {
-        println!();
-        println!("# IP 归属: 本地缓存 → ip-api.com → 兜底源（私网地址不查询）");
-    }
-    Ok(())
-}
-
-fn run_whois(ips: &[String]) -> Result<()> {
-    use procnet_core::fmt::is_private;
-    let mut local: Vec<(String, String)> = Vec::new();
-    let mut public: Vec<String> = Vec::new();
-    for ip in ips {
-        let t = ip.trim().to_lowercase();
-        if t.is_empty() || t == "0.0.0.0" || t == "::" {
-            local.push((ip.clone(), "未连接".into()));
-            continue;
-        }
-        let norm = if let Some(v4) = t.strip_prefix("::ffff:") {
-            if !v4.contains(':') { v4.to_string() } else { t.clone() }
-        } else {
-            t.clone()
-        };
-        if is_private(&norm) {
-            local.push((ip.clone(), "内网/保留".into()));
-            continue;
-        }
-        public.push(norm);
-    }
-    let (m, src_map) = procnet_core::ipintel::resolve_with_source(&public);
-    for ip in &public {
-        let cell = match m.get(ip) {
-            Some(Some(info)) => info.display(),
-            _ => "-".to_string(),
-        };
-        let s = src_map.get(ip).map(|s| s.as_str()).unwrap_or("-");
-        println!("{:<20} {:<36}  [来源: {s}]", ip, cell);
-    }
-    for (ip, cell) in &local {
-        println!("{:<20} {:<36}  [本地: {}]", ip, cell, cell);
-    }
-    Ok(())
 }

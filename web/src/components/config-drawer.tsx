@@ -1,16 +1,9 @@
-import { type SVGProps } from 'react'
 import { Root as Radio, Item } from '@radix-ui/react-radio-group'
-import { CircleCheck, RotateCcw, Settings } from 'lucide-react'
-import { IconDir } from '@/assets/custom/icon-dir'
-import { IconLayoutCompact } from '@/assets/custom/icon-layout-compact'
-import { IconLayoutDefault } from '@/assets/custom/icon-layout-default'
-import { IconLayoutFull } from '@/assets/custom/icon-layout-full'
-import { IconSidebarFloating } from '@/assets/custom/icon-sidebar-floating'
-import { IconSidebarInset } from '@/assets/custom/icon-sidebar-inset'
-import { IconSidebarSidebar } from '@/assets/custom/icon-sidebar-sidebar'
-import { IconThemeDark } from '@/assets/custom/icon-theme-dark'
-import { IconThemeLight } from '@/assets/custom/icon-theme-light'
-import { IconThemeSystem } from '@/assets/custom/icon-theme-system'
+import {
+  ArrowLeft, ArrowRight, CircleCheck, LayoutTemplate, Monitor, Moon,
+  PanelLeft, PanelLeftClose, RotateCcw, Settings, Square, Sun,
+  type LucideIcon,
+} from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useDirection } from '@/context/direction-provider'
 import { type Collapsible, useLayout } from '@/context/layout-provider'
@@ -119,14 +112,12 @@ function SectionTitle({
 
 function RadioGroupItem({
   item,
-  isTheme = false,
 }: {
   item: {
     value: string
     label: string
-    icon: (props: SVGProps<SVGSVGElement>) => React.ReactElement
+    icon: LucideIcon
   }
-  isTheme?: boolean
 }) {
   return (
     <Item
@@ -154,10 +145,7 @@ function RadioGroupItem({
           aria-hidden='true'
         />
         <item.icon
-          className={cn(
-            !isTheme &&
-              'fill-primary stroke-primary group-data-[state=unchecked]:fill-muted-foreground group-data-[state=unchecked]:stroke-muted-foreground'
-          )}
+          className='mx-auto my-3 size-7 text-muted-foreground group-data-[state=checked]:text-primary'
           aria-hidden='true'
         />
       </div>
@@ -193,20 +181,20 @@ function ThemeConfig() {
           {
             value: 'system',
             label: 'System',
-            icon: IconThemeSystem,
+            icon: Monitor,
           },
           {
             value: 'light',
             label: 'Light',
-            icon: IconThemeLight,
+            icon: Sun,
           },
           {
             value: 'dark',
             label: 'Dark',
-            icon: IconThemeDark,
+            icon: Moon,
           },
         ].map((item) => (
-          <RadioGroupItem key={item.value} item={item} isTheme />
+          <RadioGroupItem key={item.value} item={item} />
         ))}
       </Radio>
       <div id='theme-description' className='sr-only'>
@@ -237,17 +225,17 @@ function SidebarConfig() {
           {
             value: 'inset',
             label: 'Inset',
-            icon: IconSidebarInset,
+            icon: LayoutTemplate,
           },
           {
             value: 'floating',
             label: 'Floating',
-            icon: IconSidebarFloating,
+            icon: Square,
           },
           {
             value: 'sidebar',
             label: 'Sidebar',
-            icon: IconSidebarSidebar,
+            icon: PanelLeft,
           },
         ].map((item) => (
           <RadioGroupItem key={item.value} item={item} />
@@ -295,17 +283,17 @@ function LayoutConfig() {
           {
             value: 'default',
             label: 'Default',
-            icon: IconLayoutDefault,
+            icon: PanelLeft,
           },
           {
             value: 'icon',
             label: 'Compact',
-            icon: IconLayoutCompact,
+            icon: PanelLeftClose,
           },
           {
             value: 'offcanvas',
             label: 'Full layout',
-            icon: IconLayoutFull,
+            icon: Monitor,
           },
         ].map((item) => (
           <RadioGroupItem key={item.value} item={item} />
@@ -339,16 +327,12 @@ function DirConfig() {
           {
             value: 'ltr',
             label: 'Left to Right',
-            icon: (props: SVGProps<SVGSVGElement>) => (
-              <IconDir dir='ltr' {...props} />
-            ),
+            icon: ArrowRight,
           },
           {
             value: 'rtl',
             label: 'Right to Left',
-            icon: (props: SVGProps<SVGSVGElement>) => (
-              <IconDir dir='rtl' {...props} />
-            ),
+            icon: ArrowLeft,
           },
         ].map((item) => (
           <RadioGroupItem key={item.value} item={item} />

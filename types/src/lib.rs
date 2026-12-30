@@ -62,6 +62,29 @@ pub struct HandshakeChunk {
     pub len: u32,
 }
 
+// These layouts are shared by separately compiled kernel and userspace code.
+const _: () = {
+    use core::mem::{offset_of, size_of};
+
+    assert!(size_of::<ProcVal>() == 40);
+    assert!(offset_of!(ProcVal, tx) == 16);
+    assert!(offset_of!(ProcVal, rx) == 24);
+    assert!(offset_of!(ProcVal, conns) == 32);
+    assert!(size_of::<PeerKey>() == 48);
+    assert!(offset_of!(PeerKey, socket_cookie) == 8);
+    assert!(offset_of!(PeerKey, family) == 16);
+    assert!(offset_of!(PeerKey, protocol) == 20);
+    assert!(offset_of!(PeerKey, daddr) == 24);
+    assert!(offset_of!(PeerKey, dport) == 40);
+    assert!(offset_of!(PeerKey, pad2) == 42);
+    assert!(offset_of!(PeerKey, _tail) == 44);
+    assert!(size_of::<PeerVal>() == 16);
+    assert!(offset_of!(PeerVal, rx) == 8);
+    assert!(size_of::<HandshakeChunk>() == 16);
+    assert!(offset_of!(HandshakeChunk, offset) == 8);
+    assert!(offset_of!(HandshakeChunk, len) == 12);
+};
+
 #[cfg(feature = "pod")]
 mod pod_impls {
     use super::{PeerKey, PeerVal, ProcVal};

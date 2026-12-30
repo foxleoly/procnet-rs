@@ -10,15 +10,17 @@ fn main() {
     //   RUSTC            — 父进程指向 stable 的 rustc，子 cargo 会拿它定 sysroot，
     //                      导致 build-std 去找 stable 的 rust-src（不存在）而失败
     //   RUSTFLAGS / CARGO_BUILD_* — 可能携带父进程的编译参数
-    // 清干净后由 rustup shim 按 CWD 的 rust-toolchain.toml 自选 nightly。
+    // 显式选择 nightly；stable cargo clippy 或交叉构建不得把宿主工具链带入子构建。
     let ebpf_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../ebpf");
-    let mut cmd = Command::new("cargo");
-    cmd.args(["build", "--release"])
+    let mut cmd = Command::new("rustup");
+    cmd.args(["run", "nightly", "cargo", "build", "--release"])
         .current_dir(ebpf_dir)
         .env_remove("RUSTUP_TOOLCHAIN")
         .env_remove("RUSTC")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_BUILD_RUSTC")
+        .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
         .env_remove("CARGO_BUILD_RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS");
     let status = cmd.status().expect("无法启动 cargo 构建 eBPF");

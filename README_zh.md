@@ -33,23 +33,14 @@
 | Linux arm64 | `procnet-linux-aarch64.tar.gz` | `procnet` |
 | Apple Silicon macOS | `procnet-mac-aarch64.tar.gz` | `procnet-mac` |
 
-在下载目录解压并安装。以下以 Linux x86_64 为例，其他平台按表格替换压缩包和可执行文件名。
-
-运行 `sha256sum procnet-linux-x86_64.tar.gz`（macOS 用 `shasum -a 256`），与 GitHub 发布页中该文件的 SHA-256 摘要核对，一致后再继续。如果 macOS 的 Gatekeeper 拦截了浏览器下载的版本，请用 `curl -fL -o <压缩包> <下载地址>` 下载同一发布文件，重新核对摘要后再安装。
+在下载目录解压后即可运行。下面以 Linux x86_64 为例，其他平台按表格替换压缩包和可执行文件名。
 
 ```sh
-(
-  set -e
-  scratch=$(mktemp -d)
-  trap 'rm -rf "$scratch"' EXIT
-  tar -xOzf procnet-linux-x86_64.tar.gz procnet > "$scratch/procnet"
-  mkdir -p "$HOME/.local/bin"
-  install -m 0755 "$scratch/procnet" "$HOME/.local/bin/procnet"
-  "$HOME/.local/bin/procnet" --version
-)
+tar -xzf procnet-linux-x86_64.tar.gz
+./procnet --version
 ```
 
-把 `~/.local/bin` 加入 `PATH` 后，即可直接使用命令名运行。
+如需校验下载文件，在解压前用 `sha256sum procnet-linux-x86_64.tar.gz`（macOS 用 `shasum -a 256`）核对发布页上的 SHA-256 摘要。想在任意目录运行，可以把解压出的可执行文件移到 `PATH` 中的目录。
 
 ### 通过 Agent 安装
 
@@ -93,7 +84,7 @@ Linux 用 `procnet update`，Apple Silicon Mac 用 `procnet-mac update`。加 `-
 
 ## ASN / IP 信息查询
 
-Linux 下的 `peers` 通过 ip-api.com 批量 API（`core/asn.rs`）解析地址，结果保存在 7 天 JSON 缓存（`~/.cache/procnet/asn-cache.json`）中。`asn`、`whois` 与 macOS 后端走多源降级链（`core/ipintel.rs`），先查本地 SQLite 缓存：
+`peers`、`asn` 和 `whois` 使用 `core/src/ipintel.rs` 中的多源查询，先查本地 SQLite 缓存：
 
     1. SQLite asn_cache（TTL 7 天）——未过期条目直接使用；过期条目仍会返回，但带有过期标记
     2. 批量：ip-api.com/batch（免费，主力来源，单次 ≤100 个 IP）
@@ -103,7 +94,7 @@ Linux 下的 `peers` 通过 ip-api.com 批量 API（`core/asn.rs`）解析地址
        ipfo（key，完整 WHOIS）、ip138（无 key，国内兜底）
 
 - API key 用 `procnet config set <源> <key>` 设置，保存在平台配置目录（Linux `~/.config/procnet/config.toml`，macOS `~/Library/Application Support/procnet/config.toml`，权限 600）。`config list` 只显示脱敏值。
-- 私网/保留地址在本地过滤，绝不发送给任何 API（IPv4：10/8、172.16/12、192.168/16、100.64/10、169.254/16、198.18/16、127/8、0/8、224/4；IPv6：::、::1、fc00::/7、fe80::/10、ff00::/8）。
+- 私网/保留地址在本地过滤，绝不发送给任何 API。IPv4 包括 10/8、172.16/12、192.168/16、100.64/10、169.254/16、198.18/15、127/8、0/8 和 224/4；IPv6 除私网和文档地址外，还过滤 IANA 登记为不可全局到达的特殊用途前缀。IANA 标记为可全局到达的例外仍可查询 ASN（[登记表](https://www.iana.org/assignments/iana-ipv6-special-registry)）。
 - 缓存条目 7 天后过期，过期前不会重复查询。
 - ip-api.com 免费档限制：45 请求/分钟，单次 ≤100 个 IP；分批查询时批间隔 1.4 秒。
 - API 失败或超时（20 秒硬限时）时回退到过期缓存；若无缓存则显示 `-`。
@@ -147,4 +138,4 @@ Linux 服务模板位于 `deploy/systemd/`。安装需要 sudo，通过 `SUDO_US
 - 非 root 仅能看到当前用户进程的流量（nettop 限制）；查看全系统数据需用 `sudo`。
 - 无 CONNS 列（nettop 不提供连接计数）。
 - 暂无 `iface` 模式；后续可用 `netstat -ib` 解析补上。
-- ASN 缓存、格式化与私网过滤（含 198.18/16 TUN 段）与 Linux 一致。
+- ASN 缓存、格式化与私网过滤（含 198.18/15 TUN 段）与 Linux 一致。

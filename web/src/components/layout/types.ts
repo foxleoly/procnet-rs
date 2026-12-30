@@ -1,37 +1,17 @@
 import { type LinkProps } from '@tanstack/react-router'
+import { type LucideIcon } from 'lucide-react'
 
-type User = {
-  name: string
-  email: string
-  avatar: string
-}
-
-type BaseNavItem = {
+type NavItem = {
   title: string
-  badge?: string
-  icon?: React.ElementType
+  url: NonNullable<LinkProps['to']>
+  icon: LucideIcon
 }
 
-type NavLink = BaseNavItem & {
-  url: LinkProps['to'] | (string & {})
-  items?: never
-}
-
-type NavCollapsible = BaseNavItem & {
-  items: (BaseNavItem & { url: LinkProps['to'] | (string & {}) })[]
-  url?: never
-}
-
-type NavItem = NavCollapsible | NavLink
-
-type NavGroup = {
+export type NavGroup = {
   title: string
   items: NavItem[]
 }
 
-type SidebarData = {
-  user: User
+export type SidebarData = {
   navGroups: NavGroup[]
 }
-
-export type { SidebarData, NavGroup, NavItem, NavCollapsible, NavLink }

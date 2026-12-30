@@ -99,7 +99,7 @@ export function ApiErrorBanner({
   )
 }
 
-export const WINDOW_OPTIONS = [
+const WINDOW_OPTIONS = [
   { label: '1 小时', value: '3600' },
   { label: '6 小时', value: '21600' },
   { label: '24 小时', value: '86400' },

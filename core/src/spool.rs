@@ -1,7 +1,8 @@
 //! Local durable queue shared by the Linux and macOS collectors.
 
+use std::ffi::CString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const RETRY: Duration = Duration::from_secs(2);
 const VERSION: u32 = 1;
 const STAGING: &str = ".staging-";
+const QUARANTINE: &str = ".quarantine-";
 
 type Traffic = (u32, String, u64, u64);
 type Batch = (u32, i64, Vec<Traffic>, Vec<PeerSample<String>>);
@@ -48,7 +50,6 @@ fn pending_files(path: &Path) -> Result<Vec<(String, u64)>> {
         let entry = entry?;
         let Ok(name) = entry.file_name().into_string() else { continue };
         if name.ends_with(".batch") {
-            ensure!(entry.file_type()?.is_file(), "无效的队列文件: {name}");
             pending.push((name, entry.metadata()?.len()));
         }
     }
@@ -232,14 +233,30 @@ fn drain(dir: &Directory, conn: &mut Connection) -> Result<()> {
     for (id, size) in pending {
         let path = dir.path.join(&id);
         if committed.as_ref() != Some(&id) {
-            let file = OpenOptions::new().read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path)?;
-            ensure!(file.metadata()?.is_file() && size <= MAX_BYTES, "无效的采集批次: {id}");
-            let (version, ts, traffic, peers): Batch = serde_json::from_reader(BufReader::new(file.take(size)))
-                .with_context(|| format!("读取采集批次 {id}"))?;
-            ensure!(version == VERSION, "不支持的采集批次版本: {version}");
-            db::write_sample(conn, &id, ts, &traffic, &peers)
-                .with_context(|| format!("提交采集批次 {id}"))?;
+            let batch = (|| -> Result<Batch> {
+                let file = OpenOptions::new().read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path)
+                    .with_context(|| format!("打开采集批次 {id}"))?;
+                ensure!(file.metadata()?.is_file() && size <= MAX_BYTES, "无效的采集批次: {id}");
+                let batch: Batch = serde_json::from_reader(BufReader::new(file.take(size)))
+                    .with_context(|| format!("读取采集批次 {id}"))?;
+                ensure!(batch.0 == VERSION, "不支持的采集批次版本: {}", batch.0);
+                Ok(batch)
+            })();
+            match batch {
+                Ok((_, ts, traffic, peers)) => db::write_sample(conn, &id, ts, &traffic, &peers)
+                    .with_context(|| format!("提交采集批次 {id}"))?,
+                Err(err) => {
+                    // Filesystem failures may be temporary. Preserve the pending entry for retry.
+                    if err.downcast_ref::<std::io::Error>().is_some_and(|err| err.raw_os_error() != Some(libc::ELOOP))
+                        || err.downcast_ref::<serde_json::Error>().is_some_and(serde_json::Error::is_io)
+                    {
+                        return Err(err);
+                    }
+                    quarantine(dir, &id, size, &err)?;
+                    continue;
+                }
+            }
         }
         let mut usage = dir.usage.lock().unwrap();
         fs::remove_file(path)?;
@@ -250,9 +267,81 @@ fn drain(dir: &Directory, conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+fn quarantine(dir: &Directory, id: &str, size: u64, reason: &anyhow::Error) -> Result<()> {
+    // Keep both names in the locked directory, so one directory sync makes the rename durable.
+    let source = CString::new(id)?;
+    let fd = dir.file.as_raw_fd();
+    let mut attempt = 0_u64;
+    let target = loop {
+        let target = format!("{QUARANTINE}{attempt}-{id}.invalid");
+        let name = CString::new(target.as_str())?;
+        #[cfg(target_os = "linux")]
+        let status = unsafe { libc::renameat2(fd, source.as_ptr(), fd, name.as_ptr(), libc::RENAME_NOREPLACE) };
+        #[cfg(target_os = "macos")]
+        let status = unsafe { libc::renameatx_np(fd, source.as_ptr(), fd, name.as_ptr(), libc::RENAME_EXCL) };
+        if status == 0 {
+            break target;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != ErrorKind::AlreadyExists {
+            return Err(err).with_context(|| format!("隔离无效采集批次 {id}"));
+        }
+        attempt = attempt.checked_add(1).context("隔离文件名冲突")?;
+    };
+    // Account for the successful rename even if directory sync fails and replay has to retry.
+    let mut usage = dir.usage.lock().unwrap();
+    usage.files -= 1;
+    usage.bytes -= size;
+    dir.file.sync_all()?;
+    eprintln!("[log] 无效批次已隔离为 {target}: {reason:#}");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_batches_are_preserved_and_do_not_block_valid_replay() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let queue_path = root.path().join("pending");
+        let database = root.path().join("procnet.db");
+        fs::create_dir(&queue_path)?;
+        let malformed = b"not a collector batch";
+        let malformed_id = format!("{:020}-bad.batch", 100_i64);
+        fs::write(queue_path.join(&malformed_id), malformed)?;
+        let preserved = queue_path.join(format!("{QUARANTINE}0-{malformed_id}.invalid"));
+        fs::write(&preserved, b"previously quarantined batch")?;
+        let newer_id = format!("{:020}-unknown.batch", 101_i64);
+        let unsupported = serde_json::to_vec(&(2_u32, 101_i64, Vec::<Traffic>::new(), Vec::<PeerSample<String>>::new()))?;
+        fs::write(queue_path.join(&newer_id), &unsupported)?;
+        let symlink_id = format!("{:020}-link.batch", 102_i64);
+        let target = root.path().join("outside");
+        fs::write(&target, b"keep symlink target unchanged")?;
+        std::os::unix::fs::symlink(&target, queue_path.join(&symlink_id))?;
+        let db_path = database.clone();
+        let mut queue = SampleQueue::start(queue_path.clone(), None, move || {
+            let conn = Connection::open(db_path.clone())?;
+            conn.busy_timeout(Duration::from_millis(100))?;
+            db::create_tables(&conn)?;
+            Ok(conn)
+        })?;
+        queue.enqueue(103, &[(42, "valid".into(), 12, 7)], &[])?;
+        queue.finish()?;
+        let conn = Connection::open(&database)?;
+        assert_eq!(db::query_process(&conn, 103, 42)?[0].2, 12);
+        assert_eq!(fs::read(&preserved)?, b"previously quarantined batch");
+        assert_eq!(fs::read(queue_path.join(format!("{QUARANTINE}1-{malformed_id}.invalid")))?, malformed);
+        assert_eq!(fs::read(queue_path.join(format!("{QUARANTINE}0-{newer_id}.invalid")))?, unsupported);
+        assert_eq!(fs::read_link(queue_path.join(format!("{QUARANTINE}0-{symlink_id}.invalid")))?, target);
+        assert_eq!(fs::read(&target)?, b"keep symlink target unchanged");
+        let reopened = database.clone();
+        SampleQueue::start(queue_path.clone(), None, move || Ok(Connection::open(&reopened)?))?.finish()?;
+        assert!(pending_files(&queue_path)?.is_empty());
+        assert_eq!(fs::read_dir(&queue_path)?.count(), 4);
+        assert_eq!(db::query_process(&conn, 103, 42)?[0].2, 12);
+        Ok(())
+    }
 
     #[test]
     fn locked_database_spools_and_replays_after_restart() -> Result<()> {
@@ -294,6 +383,40 @@ mod tests {
         assert_eq!(db::query_process(&writer, 99, 42)?, [(42, "test".into(), 20, 10)]);
         let rows = db::query_peers(&writer, 99, 42, 5, "", "")?;
         assert_eq!((rows[0].tx, rows[0].rx, rows[0].host.as_deref()), (10, 5, Some("example.com")));
+        Ok(())
+    }
+
+    #[test]
+    fn replay_cleans_committed_batch_before_advancing_receipt() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for committed_ts in 100..104 {
+            let mut conn = Connection::open_in_memory()?;
+            db::create_tables(&conn)?;
+            let path = root.path().join(committed_ts.to_string());
+            fs::create_dir(&path)?;
+            let traffic = vec![(42, "test".into(), 10, 5)];
+            let mut bytes = 0;
+            for ts in 100..104 {
+                let id = format!("{ts:020}-fixture.batch");
+                let peers: Vec<PeerSample<String>> = Vec::new();
+                let payload = serde_json::to_vec(&(VERSION, ts, &traffic, &peers))?;
+                fs::write(path.join(&id), &payload)?;
+                bytes += payload.len() as u64;
+                if ts == committed_ts {
+                    db::write_sample(&mut conn, &id, ts, &traffic, &peers)?;
+                }
+            }
+            let dir = Directory {
+                owner: None,
+                file: File::open(&path)?,
+                path,
+                usage: std::sync::Mutex::new(Usage { files: 4, bytes }),
+            };
+            drain(&dir, &mut conn)?;
+            drain(&dir, &mut conn)?;
+            assert!(pending_files(&dir.path)?.is_empty());
+            assert_eq!(db::query_process(&conn, 100, 42)?, [(42, "test".into(), 40, 20)]);
+        }
         Ok(())
     }
 

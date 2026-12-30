@@ -25,7 +25,7 @@ export interface TrafficRow {
   total_human: string
 }
 
-export interface TrafficResp {
+interface TrafficResp {
   since_sec: number
   pid: number
   now: number
@@ -59,7 +59,7 @@ export interface PeerRow {
   total_human: string
 }
 
-export interface PeersResp {
+interface PeersResp {
   since_sec: number
   pid: number
   top: number
@@ -80,7 +80,7 @@ export interface AsnRow {
   note?: string
 }
 
-export interface AsnResp {
+interface AsnResp {
   rows: AsnRow[]
 }
 
@@ -187,7 +187,7 @@ export const procnetApi = {
     await get<TrafficResp>('/api/traffic', { since: 1 }, config)
     return health
   },
-  health: () => get<Health>('/api/health'),
+  freshness: () => get<Pick<Health, 'latest_age_sec'>>('/api/health', { count: 0 }),
   traffic: (opts?: { since?: number; pid?: number }) =>
     get<TrafficResp>('/api/traffic', {
       since: opts?.since,

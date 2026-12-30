@@ -38,18 +38,15 @@ pub fn run(args: &[String]) -> Result<()> {
 
 /// query 模式：从 SQLite 读历史
 fn run_query(pid: u32, last: i64, by_peer: bool, top: usize) -> Result<()> {
-    let conn = db::open()?;
+    let conn = db::open_history(by_peer)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0) as i64;
-    let since = now - last;
+    let since = now.saturating_sub(last);
     if by_peer {
         let rows = db::query_peers(&conn, since, pid, top, "", "")?;
-        println!(
-            "{:<8} {:<16} {:<32} {:<5} {:>12} {:>12} {}",
-            "PID", "COMM", "PEER", "PROTO", "TX", "RX", "HOST"
-        );
+        println!("{:<8} {:<16} {:<32} {:<5} {:>12} {:>12} HOST", "PID", "COMM", "PEER", "PROTO", "TX", "RX");
         if rows.is_empty() {
             println!("  (近 {last}s 无数据)");
         }
@@ -81,7 +78,7 @@ fn run_query(pid: u32, last: i64, by_peer: bool, top: usize) -> Result<()> {
                 comm,
                 fmt_bytes(*tx as u64),
                 fmt_bytes(*rx as u64),
-                fmt_bytes((*tx + *rx) as u64)
+                fmt_bytes((i128::from(*tx) + i128::from(*rx)) as u64)
             );
         }
     }

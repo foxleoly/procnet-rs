@@ -34,6 +34,8 @@ fn nettop_csv(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+const DAY_US: u64 = 86_400_000_000;
+
 /// "15:19:21.077583" → 当日微秒数（采样分块用）
 fn time_us(s: &str) -> Option<u64> {
     let (hms, frac) = s.split_once('.')?;
@@ -41,8 +43,12 @@ fn time_us(s: &str) -> Option<u64> {
     let h: u64 = it.next()?.parse().ok()?;
     let m: u64 = it.next()?.parse().ok()?;
     let sec: u64 = it.next()?.parse().ok()?;
-    let frac_us: u64 = frac.chars().take(6).collect::<String>().parse().unwrap_or(0);
-    Some(((h * 3600 + m * 60 + sec) * 1_000_000 + frac_us) % 86_400_000_000)
+    if h >= 24 || m >= 60 || sec >= 60 || it.next().is_some() {
+        return None;
+    }
+    let end = frac.char_indices().nth(6).map_or(frac.len(), |(offset, _)| offset);
+    let frac_us: u64 = frac[..end].parse().unwrap_or(0);
+    Some((h * 3600 + m * 60 + sec) * 1_000_000 + frac_us)
 }
 
 fn parse_u64(s: &str) -> u64 {
@@ -50,31 +56,26 @@ fn parse_u64(s: &str) -> u64 {
 }
 
 /// 解析 nettop CSV 全部行。连接行归属到其前面最近的进程行。
-fn parse_lines(csv: &str) -> Vec<(u64, Line)> {
-    let mut out = Vec::new();
-    let mut last_proc: Option<(String, u32)> = None;
-    for line in csv.lines() {
-        if line.starts_with("time,") || line.trim().is_empty() {
-            continue;
-        }
-        let f: Vec<&str> = line.split(',').collect();
-        if f.len() < 6 {
-            continue;
-        }
-        let Some(t) = time_us(f[0]) else { continue };
-        let second = f[1].trim();
+fn parse_lines(csv: &str) -> impl Iterator<Item = (u64, Line)> + '_ {
+    let mut last_proc: Option<(&str, u32)> = None;
+    csv.lines().filter_map(move |line| {
+        let mut fields = line.split(',');
+        let [Some(timestamp), Some(second), _, Some(state), Some(rx), Some(tx)] =
+            std::array::from_fn(|_| fields.next()) else { return None };
+        let t = time_us(timestamp)?;
+        let second = second.trim();
         if second.contains("<->") {
             // 连接行："tcp4 local<->remote" 或 "udp4 local<->remote"
-            let Some((_, ep)) = second.split_once(' ') else { continue };
-            let Some((_, remote)) = ep.split_once("<->") else { continue };
-            if f[3].trim() == "Listen" || remote.contains('*') {
-                continue; // 监听/通配连接无流量意义，跳过
+            let (_, ep) = second.split_once(' ')?;
+            let (_, remote) = ep.split_once("<->")?;
+            if state.trim() == "Listen" || remote.contains('*') {
+                return None;
             }
-            let (name, pid) = last_proc.clone().unwrap_or_default();
-            out.push((
+            let (name, pid) = last_proc.unwrap_or_default();
+            Some((
                 t,
                 Line::Conn {
-                    name,
+                    name: name.to_owned(),
                     pid,
                     socket: second.to_string(),
                     remote: if second.starts_with("tcp6 ") || second.starts_with("udp6 ") {
@@ -85,66 +86,67 @@ fn parse_lines(csv: &str) -> Vec<(u64, Line)> {
                     } else {
                         remote.to_string()
                     },
-                    bytes_in: parse_u64(f[4]),
-                    bytes_out: parse_u64(f[5]),
+                    bytes_in: parse_u64(rx),
+                    bytes_out: parse_u64(tx),
                 },
-            ));
+            ))
         } else {
-            // 进程行："name.pid"（名字可含点，按最后一个点切）
-            let Some((name, pidstr)) = second.rsplit_once('.') else { continue };
-            let Ok(pid) = pidstr.parse::<u32>() else { continue };
-            let name = name.to_string();
-            last_proc = Some((name.clone(), pid));
-            out.push((
+            // A process name can contain dots, so split at its final dot.
+            let (name, pid) = second.rsplit_once('.')?;
+            let pid = pid.parse::<u32>().ok()?;
+            last_proc = Some((name, pid));
+            Some((
                 t,
                 Line::Proc {
-                    name,
+                    name: name.to_owned(),
                     pid,
-                    bytes_in: parse_u64(f[4]),
-                    bytes_out: parse_u64(f[5]),
+                    bytes_in: parse_u64(rx),
+                    bytes_out: parse_u64(tx),
                 },
-            ));
+            ))
         }
-    }
-    out
+    })
 }
 
 /// 按时间间隔分块（同采样内抖动 <10ms，采样间隔 ≥1s；阈值 500ms）
-fn split_samples(lines: Vec<(u64, Line)>) -> Vec<Vec<Line>> {
-    let mut groups: Vec<Vec<Line>> = Vec::new();
+fn sample_window(csv: &str) -> Result<(Vec<Line>, Vec<Line>)> {
+    let mut first = None;
+    let mut last = Vec::new();
     let mut prev: Option<u64> = None;
-    for (t, l) in lines {
-        let new_group = match prev {
-            None => true,
-            Some(p) => p.saturating_sub(t).max(t.saturating_sub(p)) > 500_000,
-        };
-        if new_group || groups.is_empty() {
-            groups.push(Vec::new());
+    for (timestamp, line) in parse_lines(csv) {
+        if prev.is_some_and(|previous| {
+            let distance = previous.abs_diff(timestamp);
+            distance.min(DAY_US - distance) > 500_000
+        }) {
+            first.get_or_insert_with(|| std::mem::take(&mut last));
+            last.clear();
         }
-        groups.last_mut().unwrap().push(l);
-        prev = Some(t);
+        last.push(line);
+        prev = Some(timestamp);
     }
-    groups
+    let Some(first) = first else {
+        bail!("nettop 采样不足（{} 组），稍后再试", usize::from(!last.is_empty()));
+    };
+    Ok((first, last))
+}
+
+fn snap_delta(csv: &str) -> Result<Vec<(u32, String, u64, u64)>> {
+    let (first, last) = sample_window(csv)?;
+    Ok(process_deltas(&first, &last))
 }
 
 /// 取首尾采样的进程级差值：(pid, 进程名, TX, RX)
-fn snap_delta(csv: &str) -> Result<Vec<(u32, String, u64, u64)>> {
-    let samples = split_samples(parse_lines(csv));
-    if samples.len() < 2 {
-        bail!("nettop 采样不足（{} 组），稍后再试", samples.len());
-    }
-    let first = &samples[0];
-    let last = &samples[samples.len() - 1];
-    let mut base: HashMap<(String, u32), (u64, u64)> = HashMap::new();
+fn process_deltas(first: &[Line], last: &[Line]) -> Vec<(u32, String, u64, u64)> {
+    let mut base = HashMap::new();
     for l in first {
         if let Line::Proc { name, pid, bytes_in, bytes_out } = l {
-            base.insert((name.clone(), *pid), (*bytes_in, *bytes_out));
+            base.insert((name.as_str(), *pid), (*bytes_in, *bytes_out));
         }
     }
     let mut rows: Vec<(u32, String, u64, u64)> = Vec::new();
     for l in last {
         if let Line::Proc { name, pid, bytes_in, bytes_out } = l {
-            let b = base.get(&(name.clone(), *pid)).copied().unwrap_or((0, 0));
+            let b = base.get(&(name.as_str(), *pid)).copied().unwrap_or((0, 0));
             rows.push((
                 *pid,
                 name.clone(),
@@ -154,7 +156,7 @@ fn snap_delta(csv: &str) -> Result<Vec<(u32, String, u64, u64)>> {
         }
     }
     rows.sort_by_key(|(_, _, tx, rx)| std::cmp::Reverse(tx.saturating_add(*rx)));
-    Ok(rows)
+    rows
 }
 
 fn print_snap_rows(rows: &[(u32, String, u64, u64)]) {
@@ -204,24 +206,18 @@ pub fn run_watch() -> Result<()> {
 
 type PeerDeltas = HashMap<(u32, String, &'static str), (String, u64, u64)>;
 
-fn peer_deltas(csv: &str) -> Result<PeerDeltas> {
-    let samples = split_samples(parse_lines(csv));
-    if samples.len() < 2 {
-        bail!("nettop 采样不足（{} 组），稍后再试", samples.len());
-    }
-    let first = &samples[0];
-    let last = &samples[samples.len() - 1];
-    let mut base: HashMap<(u32, String), (u64, u64)> = HashMap::new();
+fn peer_deltas(first: &[Line], last: &[Line]) -> PeerDeltas {
+    let mut base = HashMap::new();
     for l in first {
         if let Line::Conn { pid, socket, bytes_in, bytes_out, .. } = l {
-            base.insert((*pid, socket.clone()), (*bytes_in, *bytes_out));
+            base.insert((*pid, socket.as_str()), (*bytes_in, *bytes_out));
         }
     }
     // 按 (pid, remote) 聚合差值
     let mut agg = PeerDeltas::new();
     for l in last {
         if let Line::Conn { name, pid, socket, remote, bytes_in, bytes_out } = l {
-            let b = base.get(&(*pid, socket.clone())).copied().unwrap_or((0, 0));
+            let b = base.get(&(*pid, socket.as_str())).copied().unwrap_or((0, 0));
             let protocol = if socket.starts_with("tcp") { "TCP" } else if socket.starts_with("udp") { "UDP" } else { "" };
             let e = agg
                 .entry((*pid, remote.clone(), protocol))
@@ -230,7 +226,7 @@ fn peer_deltas(csv: &str) -> Result<PeerDeltas> {
             e.2 = e.2.saturating_add(bytes_in.saturating_sub(b.0));
         }
     }
-    Ok(agg)
+    agg
 }
 
 pub fn collect() {
@@ -247,8 +243,9 @@ fn collect_samples() -> Result<()> {
     let mut queue = SampleQueue::open()?;
     loop {
         let csv = nettop_csv(&["-L", "2", "-s", "2", "-x", "-n"])?;
-        let traffic = snap_delta(&csv)?;
-        let peers: Vec<_> = peer_deltas(&csv)?
+        let (first, last) = sample_window(&csv)?;
+        let traffic = process_deltas(&first, &last);
+        let peers: Vec<_> = peer_deltas(&first, &last)
             .into_iter()
             .filter(|(_, (_, tx, rx))| *tx != 0 || *rx != 0)
             .map(|((pid, peer, protocol), (comm, tx, rx))| PeerSample {
@@ -262,7 +259,8 @@ fn collect_samples() -> Result<()> {
 
 pub fn run_peers(secs: usize) -> Result<()> {
     let csv = nettop_csv(&["-L", "2", "-s", &secs.to_string(), "-x", "-n"])?;
-    let agg = peer_deltas(&csv)?;
+    let (first, last) = sample_window(&csv)?;
+    let agg = peer_deltas(&first, &last);
     // 收集公网 IP 查 ASN
     let mut ips: Vec<String> = Vec::new();
     for (_, remote, _) in agg.keys() {
@@ -320,4 +318,96 @@ fn ip_of(remote: &str) -> String {
         .unwrap_or(remote)
         .trim();
     ip.trim_start_matches('[').trim_end_matches(']').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ip_of, peer_deltas, sample_window, snap_delta, time_us};
+    use std::collections::HashMap;
+
+    #[test]
+    fn middle_snapshots_do_not_change_first_to_last_deltas() -> anyhow::Result<()> {
+        for middle_count in 0..=8 {
+            let mut csv = String::from("12:00:00.000000,client.42,,,100,200\n");
+            for second in 1..=middle_count {
+                use std::fmt::Write as _;
+                writeln!(csv, "12:00:{second:02}.000000,client.42,,,800,900")?;
+            }
+            csv.push_str("12:00:10.000000,client.42,,,110,220\n");
+            assert_eq!(snap_delta(&csv)?, [(42, "client".into(), 20, 10)]);
+        }
+        assert!(snap_delta("").is_err());
+        assert!(snap_delta("12:00:00.000000,client.42,,,100,200\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn midnight_does_not_split_rows_in_the_same_sample() -> anyhow::Result<()> {
+        let csv = concat!(
+            "23:59:58.000000,client.42,,,100,200\n",
+            "23:59:59.999000,client.42,,,110,230\n",
+            "00:00:00.001000,other.43,,,20,11\n",
+        );
+        let rows = snap_delta(csv)?;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains(&(42, "client".into(), 30, 10)));
+        assert!(rows.contains(&(43, "other".into(), 11, 20)));
+        for time in ["24:00:00.000000", "01:60:00.000000", "00:00:9223372036854775807.000000"] {
+            assert_eq!(time_us(time), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn peer_deltas_keep_tcp_and_udp_distinct_for_the_same_peer() {
+        for (family, local, remote, peer, ip) in [
+            (4, "192.0.2.5:51000", "198.51.100.8:443", "198.51.100.8:443", "198.51.100.8"),
+            (6, "2001:db8::5.51000", "2001:db8::8.443", "[2001:db8::8]:443", "2001:db8::8"),
+        ] {
+            let csv = format!(
+                "time,command,interface,state,bytes_in,bytes_out\n\
+                 12:00:00.000000,com.example.sync.42,,,900,400\n\
+                 12:00:00.001000,tcp{family} {local}<->{remote},en0,Established,100,20\n\
+                 12:00:00.002000,udp{family} {local}<->{remote},en0,,800,380\n\
+                 12:00:01.000000,com.example.sync.42,,,918,431\n\
+                 12:00:01.001000,udp{family} {local}<->{remote},en0,,811,398\n\
+                 12:00:01.002000,tcp{family} {local}<->{remote},en0,Established,107,33\n"
+            );
+
+            let (first, last) = sample_window(&csv).unwrap();
+            assert_eq!(
+                peer_deltas(&first, &last),
+                HashMap::from([
+                    ((42, peer.to_owned(), "TCP"), ("com.example.sync".to_owned(), 13, 7)),
+                    ((42, peer.to_owned(), "UDP"), ("com.example.sync".to_owned(), 18, 11)),
+                ])
+            );
+            assert_eq!(ip_of(peer), ip);
+            assert_eq!(snap_delta(&csv).unwrap(), vec![(42, "com.example.sync".to_owned(), 31, 18)]);
+        }
+    }
+
+    #[test]
+    fn first_and_last_snapshots_clamp_resets_before_aggregating_concurrent_sockets() {
+        let csv = "time,command,interface,state,bytes_in,bytes_out\n\
+                   12:00:00.000000,com.example.sync.42,,,300,100\n\
+                   12:00:00.001000,tcp6 2001:db8::5.51000<->2001:db8::8.443,en0,Established,100,20\n\
+                   12:00:00.002000,tcp6 2001:db8::5.51001<->2001:db8::8.443,en0,Established,200,80\n\
+                   12:00:01.000000,com.example.sync.42,,,303,109\n\
+                   12:00:01.001000,tcp6 2001:db8::5.51000<->2001:db8::8.443,en0,Established,101,23\n\
+                   12:00:01.002000,tcp6 2001:db8::5.51001<->2001:db8::8.443,en0,Established,202,86\n\
+                   12:00:02.000000,com.example.sync.42,,,218,129\n\
+                   12:00:02.001000,tcp6 2001:db8::5.51001<->2001:db8::8.443,en0,Established,212,96\n\
+                   12:00:02.002000,tcp6 2001:db8::5.51000<->2001:db8::8.443,en0,Established,6,33\n";
+
+        assert_eq!(snap_delta(csv).unwrap(), vec![(42, "com.example.sync".to_owned(), 29, 0)]);
+        let (first, last) = sample_window(csv).unwrap();
+        assert_eq!(
+            peer_deltas(&first, &last),
+            HashMap::from([(
+                (42, "[2001:db8::8]:443".to_owned(), "TCP"),
+                ("com.example.sync".to_owned(), 29, 12),
+            )])
+        );
+    }
 }

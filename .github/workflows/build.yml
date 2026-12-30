@@ -97,6 +97,10 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: cargo +stable build --release --target ${{ matrix.target }} -p procnet
 
+      - name: Test Linux CLI and shared core
+        if: matrix.arch == 'x86_64'
+        run: cargo +stable test --target x86_64-unknown-linux-gnu -p procnet-core -p procnet
+
       - name: Package
         run: |
           mkdir -p dist/procnet-linux-${{ matrix.arch }}
@@ -125,6 +129,9 @@ jobs:
 
       - name: Build
         run: cargo build --release -p procnet-mac
+
+      - name: Test macOS CLI and shared core
+        run: cargo test -p procnet-core -p procnet-mac
 
       - name: Package
         run: |

@@ -72,7 +72,9 @@ pub fn serve(args: &[String]) -> Result<()> {
                 usage_api();
                 return Ok(());
             }
-            other => bail!("未知参数 {other}（serve 选项: --listen ADDR / --token TOK / --web-dir DIR / -h）"),
+            other => bail!(
+                "未知参数 {other}（serve 选项: --listen ADDR / --token TOK / --web-dir DIR / -h）"
+            ),
         }
     }
 
@@ -95,8 +97,7 @@ pub fn serve(args: &[String]) -> Result<()> {
     if cli_token_configured {
         drop(db::open()?);
     }
-    let server =
-        Server::http(listen).map_err(|e| anyhow!(e.to_string()))?;
+    let server = Server::http(listen).map_err(|e| anyhow!(e.to_string()))?;
     let dbp = db::db_path()?;
     println!("procnet API:  http://{listen}    数据源: {}", dbp.display());
     println!(
@@ -118,13 +119,22 @@ pub fn serve(args: &[String]) -> Result<()> {
 
     let (asn_tx, asn_rx) = std::sync::mpsc::sync_channel::<(tiny_http::Request, AsnQuery)>(1);
     let cors = token.is_some();
-    std::thread::Builder::new().name("procnet-asn".into()).spawn(move || {
-        for (req, query) in asn_rx {
-            respond_json(req, api_asn(query), cors);
-        }
-    })?;
+    std::thread::Builder::new()
+        .name("procnet-asn".into())
+        .spawn(move || {
+            for (req, query) in asn_rx {
+                respond_json(req, api_asn(query), cors);
+            }
+        })?;
+    let mut health = HealthReader::default();
     for req in server.incoming_requests() {
-        handle_one(req, token.as_deref(), web_dir.as_deref(), &asn_tx);
+        handle_one(
+            req,
+            token.as_deref(),
+            web_dir.as_deref(),
+            &asn_tx,
+            &mut health,
+        );
     }
     Ok(())
 }
@@ -134,7 +144,9 @@ fn parse_listen(v: &str) -> Result<SocketAddr> {
         v.parse()
             .with_context(|| format!("listen 地址无效: {v}（形如 127.0.0.1:8787 / 0.0.0.0:8787）"))
     } else {
-        format!("127.0.0.1:{v}").parse().with_context(|| format!("端口无效: {v}"))
+        format!("127.0.0.1:{v}")
+            .parse()
+            .with_context(|| format!("端口无效: {v}"))
     }
 }
 
@@ -145,6 +157,7 @@ fn handle_one(
     token: Option<&str>,
     web_dir: Option<&Path>,
     asn_tx: &std::sync::mpsc::SyncSender<(tiny_http::Request, AsnQuery)>,
+    health: &mut HealthReader,
 ) {
     let url = req.url().to_string();
     let (path, query) = match url.split_once('?') {
@@ -171,62 +184,80 @@ fn handle_one(
             respond_preflight(req, token.is_some());
             return;
         }
-        Method::Get => {},
+        Method::Get => {}
         _ => {
             method_not_allowed(req, token.is_some(), b"GET, OPTIONS");
             return;
         }
     }
     let out = match path.as_str() {
-            "/" => (
-                StatusCode(404),
-                json!({ "error": "not found", "hint": "API 端点在 /api/ 下: /api/health /api/traffic /api/peers /api/peer-ips /api/asn" }),
-            ),
-            "/api/health" => api_health(token),
-            p @ ("/api/traffic" | "/api/peers" | "/api/peer-ips" | "/api/asn") => {
-                if !authorized(req.headers(), &query, token) {
-                    unauthorized()
-                } else {
-                    match p {
-                        "/api/traffic" => api_traffic(&query),
-                        "/api/peers" => api_peers(&query),
-                        "/api/peer-ips" => api_peer_ips(&query),
-                        _ => {
-                            use std::sync::mpsc::TrySendError;
-                            let parsed = match parse_asn(&query) {
-                                Ok(parsed) if !parsed.public.is_empty() => parsed,
-                                Ok(parsed) => {
-                                    respond_json(req, (StatusCode(200), json!({ "rows": parsed.rows })), token.is_some());
-                                    return;
-                                }
-                                Err(error) => {
-                                    respond_json(req, error, token.is_some());
-                                    return;
-                                }
-                            };
-                            if let Some(rows) = cached_asn_rows(&parsed.public) {
-                                let mut response = parsed.rows;
-                                response.extend(rows);
-                                respond_json(req, (StatusCode(200), json!({ "rows": response })), token.is_some());
+        "/" => (
+            StatusCode(404),
+            json!({ "error": "not found", "hint": "API 端点在 /api/ 下: /api/health /api/traffic /api/peers /api/peer-ips /api/asn" }),
+        ),
+        "/api/health" => api_health(
+            health,
+            token,
+            param(&query, "count").as_deref() != Some("0"),
+        ),
+        p @ ("/api/traffic" | "/api/peers" | "/api/peer-ips" | "/api/asn") => {
+            if !authorized(req.headers(), &query, token) {
+                unauthorized()
+            } else {
+                match p {
+                    "/api/traffic" => api_traffic(&query),
+                    "/api/peers" => api_peers(&query),
+                    "/api/peer-ips" => api_peer_ips(&query),
+                    _ => {
+                        use std::sync::mpsc::TrySendError;
+                        let parsed = match parse_asn(&query) {
+                            Ok(parsed) if !parsed.public.is_empty() => parsed,
+                            Ok(parsed) => {
+                                respond_json(
+                                    req,
+                                    (StatusCode(200), json!({ "rows": parsed.rows })),
+                                    token.is_some(),
+                                );
                                 return;
                             }
-                            match asn_tx.try_send((req, parsed)) {
-                                Ok(()) => {},
-                                Err(TrySendError::Full((req, _)) | TrySendError::Disconnected((req, _))) => {
-                                    respond_json(req, (StatusCode(503), json!({"error": "ASN 服务忙，请稍后重试"})), token.is_some());
-                                }
+                            Err(error) => {
+                                respond_json(req, error, token.is_some());
+                                return;
                             }
+                        };
+                        if let Some(rows) = cached_asn_rows(&parsed.public) {
+                            let mut response = parsed.rows;
+                            response.extend(rows);
+                            respond_json(
+                                req,
+                                (StatusCode(200), json!({ "rows": response })),
+                                token.is_some(),
+                            );
                             return;
                         }
+                        match asn_tx.try_send((req, parsed)) {
+                            Ok(()) => {}
+                            Err(
+                                TrySendError::Full((req, _)) | TrySendError::Disconnected((req, _)),
+                            ) => {
+                                respond_json(
+                                    req,
+                                    (StatusCode(503), json!({"error": "ASN 服务忙，请稍后重试"})),
+                                    token.is_some(),
+                                );
+                            }
+                        }
+                        return;
                     }
                 }
             }
-            _ => (
-                StatusCode(404),
-                json!({
-                    "error": format!("端点不存在: {path}（可用: /api/health /api/traffic /api/peers /api/peer-ips /api/asn）"),
-                }),
-            ),
+        }
+        _ => (
+            StatusCode(404),
+            json!({
+                "error": format!("端点不存在: {path}（可用: /api/health /api/traffic /api/peers /api/peer-ips /api/asn）"),
+            }),
+        ),
     };
 
     respond_json(req, out, token.is_some());
@@ -234,7 +265,11 @@ fn handle_one(
 
 fn respond_preflight(req: tiny_http::Request, cors: bool) {
     // tiny_http adds Content-Length even to empty 204 responses.
-    let version = if req.http_version() == &tiny_http::HTTPVersion(1, 0) { "1.0" } else { "1.1" };
+    let version = if req.http_version() == &tiny_http::HTTPVersion(1, 0) {
+        "1.0"
+    } else {
+        "1.1"
+    };
     let mut writer = req.into_writer();
     let _ = (|| -> std::io::Result<()> {
         write!(writer, "HTTP/{version} 204 No Content\r\n")?;
@@ -251,7 +286,10 @@ fn respond_preflight(req: tiny_http::Request, cors: bool) {
 const CORS_HEADERS: [(&str, &str); 3] = [
     ("Access-Control-Allow-Origin", "*"),
     ("Access-Control-Allow-Methods", "GET, OPTIONS"),
-    ("Access-Control-Allow-Headers", "Authorization, Content-Type"),
+    (
+        "Access-Control-Allow-Headers",
+        "Authorization, Content-Type",
+    ),
 ];
 
 fn method_not_allowed(req: tiny_http::Request, cors: bool, allow: &'static [u8]) {
@@ -267,7 +305,9 @@ fn respond_json(req: tiny_http::Request, out: (StatusCode, Value), cors: bool) {
 fn respond(req: tiny_http::Request, mut resp: Response<impl std::io::Read>, cors: bool) {
     if cors {
         for (name, value) in CORS_HEADERS {
-            resp = resp.with_header(Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("静态 header"));
+            resp = resp.with_header(
+                Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("静态 header"),
+            );
         }
     }
     let _ = req.respond(resp);
@@ -284,10 +324,7 @@ fn serve_static(web_dir: &Path, url_path: &str) -> Response<std::io::Cursor<Vec<
     };
     // 防目录穿越（web_dir 在 serve 时已 canonicalize）
     if rel.split('/').any(|s| s == "..") {
-        return json_resp(
-            StatusCode(400),
-            json!({ "error": "非法路径（.. 穿越）" }),
-        );
+        return json_resp(StatusCode(400), json!({ "error": "非法路径（.. 穿越）" }));
     }
     // 目标文件：rel 存在且是文件 → 它；否则回退 index.html（SPA）
     let candidate = web_dir.join(rel);
@@ -296,7 +333,9 @@ fn serve_static(web_dir: &Path, url_path: &str) -> Response<std::io::Cursor<Vec<
     } else {
         web_dir.join("index.html")
     };
-    let content = file.canonicalize().ok()
+    let content = file
+        .canonicalize()
+        .ok()
         .filter(|path| path.starts_with(web_dir) && path.is_file())
         .and_then(|path| std::fs::read(path).ok());
     let Some(content) = content else {
@@ -304,17 +343,25 @@ fn serve_static(web_dir: &Path, url_path: &str) -> Response<std::io::Cursor<Vec<
     };
     let mime = mime_of(&file);
     let mut resp = Response::from_data(content).with_status_code(StatusCode(200));
-    resp = resp.with_header(Header::from_bytes(b"Content-Type", mime.as_bytes()).expect("静态 mime 字面量不应失败"));
+    resp = resp.with_header(
+        Header::from_bytes(b"Content-Type", mime.as_bytes()).expect("静态 mime 字面量不应失败"),
+    );
     // SPA 资源禁缓存由浏览器默认；给 index.html 一个 no-store，确保拿最新路由
     if file.file_name().and_then(|n| n.to_str()) == Some("index.html") {
-        resp = resp.with_header(Header::from_bytes(b"Cache-Control", b"no-store").expect("静态头字面量不应失败"));
+        resp = resp.with_header(
+            Header::from_bytes(b"Cache-Control", b"no-store").expect("静态头字面量不应失败"),
+        );
     }
     resp
 }
 
 fn json_resp(status: StatusCode, v: Value) -> Response<std::io::Cursor<Vec<u8>>> {
-    Response::from_string(v.to_string()).with_status_code(status)
-        .with_header(Header::from_bytes(b"Content-Type", b"application/json; charset=utf-8").expect("字面量"))
+    Response::from_string(v.to_string())
+        .with_status_code(status)
+        .with_header(
+            Header::from_bytes(b"Content-Type", b"application/json; charset=utf-8")
+                .expect("字面量"),
+        )
 }
 
 fn mime_of(p: &Path) -> &'static str {
@@ -342,7 +389,12 @@ fn authorized(headers: &[Header], query: &str, token: Option<&str>) -> bool {
     };
     let got = headers
         .iter()
-        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("authorization"))
+        .find(|h| {
+            h.field
+                .as_str()
+                .as_str()
+                .eq_ignore_ascii_case("authorization")
+        })
         .and_then(|h| h.value.as_str().split_once(' '))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
         .map(|(_, value)| value)
@@ -373,37 +425,94 @@ fn now_ts() -> i64 {
         .unwrap_or(0)
 }
 
-fn api_health(token: Option<&str>) -> (StatusCode, Value) {
+// The HTTP dispatcher is single-threaded. An idle read connection can reuse its page
+// and statement caches without keeping a WAL snapshot open across requests.
+#[derive(Default)]
+struct HealthReader {
+    connection: Option<HealthConnection>,
+}
+
+struct HealthConnection {
+    path: PathBuf,
+    identity: (u64, u64, u32, u32, u32),
+    db: rusqlite::Connection,
+}
+
+impl HealthReader {
+    fn read(&mut self, path: &Path, count_rows: bool) -> Result<(i64, Option<i64>)> {
+        use std::os::unix::fs::MetadataExt;
+        let result = (|| {
+            let meta = std::fs::metadata(path)?;
+            let identity = (meta.dev(), meta.ino(), meta.mode(), meta.uid(), meta.gid());
+            if let Some(open) = self
+                .connection
+                .as_ref()
+                .filter(|open| open.path == path && open.identity == identity)
+            {
+                return traffic_health(&open.db, count_rows);
+            }
+            self.connection = None;
+            let db = db::open_read_only_at(path)?;
+            let result = traffic_health(&db, count_rows)?;
+            self.connection = Some(HealthConnection {
+                path: path.to_owned(),
+                identity,
+                db,
+            });
+            Ok(result)
+        })();
+        if result.is_err() {
+            self.connection = None;
+        }
+        result
+    }
+}
+
+fn api_health(
+    reader: &mut HealthReader,
+    token: Option<&str>,
+    count_rows: bool,
+) -> (StatusCode, Value) {
     use serde_json::Value as V;
     let now = now_ts();
-    let dbp = db::db_path().map(|p| p.display().to_string()).unwrap_or_default();
-    // 数据新鲜度：最新一条 log 采集的时间戳
-    let Ok((latest_ts, n)) = db::open_read_only().and_then(|c| {
-        Ok(c.query_row("SELECT COALESCE(MAX(ts), 0), COUNT(*) FROM traffic", [], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-        })?)
-    }) else {
-        return (StatusCode(503), json!({ "ok": false, "error": "SQLite 不可用" }));
+    let result =
+        db::db_path().and_then(|path| reader.read(&path, count_rows).map(|data| (path, data)));
+    let Ok((path, (latest_ts, row_count))) = result else {
+        return (
+            StatusCode(503),
+            json!({ "ok": false, "error": "SQLite 不可用" }),
+        );
     };
-    (
-        StatusCode(200),
-        json!({
-            "ok": true,
-            "app": "procnet",
-            "version": crate::VERSION,
-            "auth": if token.is_some() { "token-required" } else { "open-loopback" },
-            "db": dbp,
-            "now": now,
-            "latest_ts": latest_ts,
-            "latest_age_sec": if latest_ts == 0 { V::Null } else { V::from(now - latest_ts) },
-            "traffic_rows": n,
-        }),
-    )
+    let mut body = json!({
+        "ok": true,
+        "app": "procnet",
+        "version": crate::VERSION,
+        "auth": if token.is_some() { "token-required" } else { "open-loopback" },
+        "db": path.display().to_string(),
+        "now": now,
+        "latest_ts": latest_ts,
+        "latest_age_sec": if latest_ts == 0 { V::Null } else { V::from(now.saturating_sub(latest_ts)) },
+    });
+    if let Some(count) = row_count {
+        body["traffic_rows"] = V::from(count);
+    }
+    (StatusCode(200), body)
+}
+
+fn traffic_health(conn: &rusqlite::Connection, count_rows: bool) -> Result<(i64, Option<i64>)> {
+    // Keep the aggregates in one snapshot and let SQLite skip the COUNT for dashboard polling.
+    let mut stmt = conn.prepare_cached(
+        "SELECT (SELECT COALESCE(MAX(ts), 0) FROM traffic),
+                CASE WHEN ?1 THEN (SELECT COUNT(*) FROM traffic) END",
+    )?;
+    Ok(stmt.query_row([count_rows], |row| Ok((row.get(0)?, row.get(1)?)))?)
 }
 
 fn param(query: &str, key: &str) -> Option<String> {
     let prefix = format!("{key}=");
-    query.split('&').find_map(|kv| kv.strip_prefix(&prefix).map(percent_decode))
+    query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix(&prefix).map(percent_decode))
 }
 
 fn percent_decode(v: &str) -> String {
@@ -412,7 +521,8 @@ fn percent_decode(v: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Some(c) = std::str::from_utf8(&b[i + 1..i + 3]).ok()
+            if let Some(c) = std::str::from_utf8(&b[i + 1..i + 3])
+                .ok()
                 .filter(|s| s.bytes().all(|byte| byte.is_ascii_hexdigit()))
                 .and_then(|s| u8::from_str_radix(s, 16).ok())
             {
@@ -440,8 +550,6 @@ fn api_traffic(query: &str) -> (StatusCode, Value) {
     let pid = param_i64(query, "pid", 0, 0, u32::MAX as i64) as u32;
     match db::open_read_only().and_then(|conn| db::query_process(&conn, now_ts() - since, pid)) {
         Ok(rows) => {
-            let mut rows: Vec<(u32, String, i64, i64)> = rows;
-            rows.sort_by_key(|r| -(r.2 + r.3));
             let body = json!({
                 "since_sec": since,
                 "pid": pid,
@@ -449,7 +557,7 @@ fn api_traffic(query: &str) -> (StatusCode, Value) {
                 "rows": rows
                     .iter()
                     .map(|(tgid, comm, tx, rx)| {
-                        let total = tx + rx;
+                        let total = i128::from(*tx) + i128::from(*rx);
                         json!({
                             "pid": tgid,
                             "comm": comm,
@@ -528,7 +636,7 @@ fn api_peers(query: &str) -> (StatusCode, Value) {
                         Some(host) if host.parse::<std::net::IpAddr>().is_ok() => (Some(host), None),
                         domain => (None, domain),
                     };
-                    let total = row.tx + row.rx;
+                    let total = i128::from(row.tx) + i128::from(row.rx);
                     json!({
                         "pid": row.pid,
                         "comm": row.comm,
@@ -565,12 +673,20 @@ fn api_peer_ips(query: &str) -> (StatusCode, Value) {
     match db::open_read_only().and_then(|conn| db::query_peer_ips(&conn, now_ts() - since)) {
         Ok(rows) => {
             let total_bytes: i64 = rows.iter().map(|(_, bytes)| bytes).sum();
-            let rows: Vec<_> = rows.into_iter().take(5)
+            let rows: Vec<_> = rows
+                .into_iter()
+                .take(5)
                 .map(|(ip, bytes)| json!({ "ip": ip.to_string(), "total_bytes": bytes }))
                 .collect();
-            (StatusCode(200), json!({ "total_bytes": total_bytes, "rows": rows }))
+            (
+                StatusCode(200),
+                json!({ "total_bytes": total_bytes, "rows": rows }),
+            )
         }
-        Err(e) => (StatusCode(500), json!({ "error": format!("读 SQLite 失败: {e}") })),
+        Err(e) => (
+            StatusCode(500),
+            json!({ "error": format!("读 SQLite 失败: {e}") }),
+        ),
     }
 }
 
@@ -616,7 +732,10 @@ fn parse_asn(query: &str) -> std::result::Result<AsnQuery, (StatusCode, Value)> 
     let mut out_rows: Vec<Value> = Vec::new();
     let mut public: Vec<String> = Vec::new();
     for ip in &ips {
-        let norm = ip.strip_prefix("::ffff:").unwrap_or(ip.as_str()).to_string();
+        let norm = ip
+            .strip_prefix("::ffff:")
+            .unwrap_or(ip.as_str())
+            .to_string();
         if norm.is_empty() || norm == "0.0.0.0" || norm == "::" || fmt::is_private(&norm) {
             out_rows.push(json!({ "ip": ip, "private": true, "asn": null, "note": "内网/保留（本地过滤，不外发）" }));
             continue;
@@ -625,18 +744,24 @@ fn parse_asn(query: &str) -> std::result::Result<AsnQuery, (StatusCode, Value)> 
     }
     let mut seen = std::collections::HashSet::new();
     public.retain(|ip| seen.insert(ip.clone()));
-    Ok(AsnQuery { rows: out_rows, public, deadline: std::time::Instant::now() + std::time::Duration::from_secs(15) })
+    Ok(AsnQuery {
+        rows: out_rows,
+        public,
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(15),
+    })
 }
 
 fn cached_asn_rows(ips: &[String]) -> Option<Vec<Value>> {
     let conn = db::open_read_only().ok()?;
     conn.busy_timeout(std::time::Duration::ZERO).ok()?;
-    db::get_asn(&conn, ips).ok()?.into_iter().map(|(ip, info, source, _, stale)| {
-        match info {
+    db::get_asn(&conn, ips)
+        .ok()?
+        .into_iter()
+        .map(|(ip, info, source, _, stale)| match info {
             Some(info) if !stale => Some(asn_row(&ip, Some(&info), &format!("local({source})"))),
             _ => None,
-        }
-    }).collect()
+        })
+        .collect()
 }
 
 fn asn_row(ip: &str, info: Option<&crate::asn::AsnInfo>, source: &str) -> Value {
@@ -649,13 +774,21 @@ fn asn_row(ip: &str, info: Option<&crate::asn::AsnInfo>, source: &str) -> Value 
 }
 
 fn api_asn(query: AsnQuery) -> (StatusCode, Value) {
-    let AsnQuery { mut rows, public, deadline } = query;
+    let AsnQuery {
+        mut rows,
+        public,
+        deadline,
+    } = query;
     if std::time::Instant::now() >= deadline {
         return (StatusCode(503), json!({ "error": "ASN 查询已超时" }));
     }
     let (map, src) = ipintel::resolve_until(&public, deadline);
     for ip in &public {
-        rows.push(asn_row(ip, map.get(ip).and_then(Option::as_ref), src.get(ip).map_or("", String::as_str)));
+        rows.push(asn_row(
+            ip,
+            map.get(ip).and_then(Option::as_ref),
+            src.get(ip).map_or("", String::as_str),
+        ));
     }
     (StatusCode(200), json!({ "rows": rows }))
 }
@@ -704,13 +837,250 @@ pub fn gen_token() -> Result<String> {
     let mut f = std::fs::File::open("/dev/urandom")
         .with_context(|| "打开 /dev/urandom 失败（token 熵源）")?;
     let mut buf = [0u8; 32];
-    f.read_exact(&mut buf).with_context(|| "读 /dev/urandom 失败")?;
+    f.read_exact(&mut buf)
+        .with_context(|| "读 /dev/urandom 失败")?;
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
-    use super::{const_eq, percent_decode};
+    use super::{
+        authorized, const_eq, handle_one, parse_asn, percent_decode, traffic_health, HealthReader,
+    };
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+    use tiny_http::Header;
+
+    #[test]
+    fn traffic_health_counts_all_rows_and_reports_the_latest_timestamp() -> anyhow::Result<()> {
+        let conn = rusqlite::Connection::open_in_memory()?;
+        crate::db::create_tables(&conn)?;
+        assert_eq!(traffic_health(&conn, true)?, (0, Some(0)));
+        assert_eq!(traffic_health(&conn, false)?, (0, None));
+        let mut latest = i64::MIN;
+        for (index, ts) in [i64::MIN, -1, 0, 100, 100, 99, i64::MAX]
+            .into_iter()
+            .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO traffic (ts, tgid, comm) VALUES (?1, ?2, 'fixture')",
+                (ts, index),
+            )?;
+            latest = latest.max(ts);
+            assert_eq!(
+                traffic_health(&conn, true)?,
+                (latest, Some(index as i64 + 1))
+            );
+            assert_eq!(traffic_health(&conn, false)?, (latest, None));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn health_reuse_observes_wal_commits_and_database_replacement() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("state.db");
+        let replacement = directory.path().join("replacement.db");
+        let writer = rusqlite::Connection::open(&path)?;
+        writer.pragma_update(None, "journal_mode", "WAL")?;
+        crate::db::create_tables(&writer)?;
+        let mut health = HealthReader::default();
+        assert_eq!(health.read(&path, false)?, (0, None));
+        writer.execute_batch(
+            "BEGIN IMMEDIATE; INSERT INTO traffic (ts, tgid, comm) VALUES (42, 1, 'fixture');",
+        )?;
+        assert_eq!(health.read(&path, false)?, (0, None));
+        writer.execute_batch("COMMIT")?;
+        assert_eq!(health.read(&path, true)?, (42, Some(1)));
+        drop(writer);
+        health.connection = None;
+
+        let old = rusqlite::Connection::open(&path)?;
+        old.pragma_update(None, "journal_mode", "DELETE")?;
+        drop(old);
+        assert_eq!(health.read(&path, false)?, (42, None));
+        let new = rusqlite::Connection::open(&replacement)?;
+        crate::db::create_tables(&new)?;
+        new.execute(
+            "INSERT INTO traffic (ts, tgid, comm) VALUES (60, 1, 'fixture')",
+            [],
+        )?;
+        drop(new);
+        std::fs::rename(&replacement, &path)?;
+        assert_eq!(health.read(&path, false)?, (60, None));
+        std::fs::remove_file(&path)?;
+        assert!(health.read(&path, false).is_err());
+        assert!(health.connection.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn asn_bounds_are_applied_before_lookup_and_deduplication() {
+        let addresses = [
+            "1.1.1.1",
+            "::FFFF:1.1.1.1",
+            "192.168.0.1",
+            "fd00::1",
+            "2001:db8::1",
+            "invalid",
+        ];
+        for count in 0..=52 {
+            let ips = addresses
+                .into_iter()
+                .cycle()
+                .take(count)
+                .collect::<Vec<_>>()
+                .join(",");
+            match parse_asn(&format!("ip={ips}")) {
+                Ok(query) => {
+                    assert!((1..=50).contains(&count));
+                    assert_eq!(query.public, ["1.1.1.1"]);
+                    assert_eq!(
+                        query.rows.len(),
+                        (0..count)
+                            .filter(|index| index % addresses.len() >= 2)
+                            .count()
+                    );
+                    assert!(query.rows.iter().all(|row| row["private"] == true));
+                }
+                Err((status, _)) => {
+                    assert!(count == 0 || count > 50);
+                    assert_eq!(status.0, 400);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn asn_parser_filters_iana_non_global_ipv6_before_online_lookup() {
+        let query = parse_asn("ip=64:ff9b:1::1,100::1,100:0:0:1::1,2001:2::1,3fff::1,5f00::1,2001:1::1,2001:3::1,2001:4:112::1,2001:20::1,2001:30::1,64:ff9b::1").unwrap();
+        assert_eq!(
+            query.public,
+            [
+                "2001:1::1",
+                "2001:3::1",
+                "2001:4:112::1",
+                "2001:20::1",
+                "2001:30::1",
+                "64:ff9b::1",
+            ]
+        );
+        assert_eq!(query.rows.len(), 6);
+        assert!(query.rows.iter().all(|row| row["private"] == true));
+    }
+    #[test]
+    fn http_contract_for_static_content_auth_and_preflight() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let web = temp.path().join("web");
+        std::fs::create_dir(&web)?;
+        let web = web.canonicalize()?;
+        std::fs::write(web.join("index.html"), "dashboard")?;
+        let outside = temp.path().join("fixture.txt");
+        std::fs::write(&outside, "outside the web root")?;
+        std::os::unix::fs::symlink(outside, web.join("fixture.txt"))?;
+        let server = tiny_http::Server::http("127.0.0.1:0")
+            .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+        let address = server.server_addr().to_ip().unwrap();
+        let cases = [
+            ("GET /peers", None, "", 200, false, "dashboard"),
+            ("HEAD /peers", None, "", 200, false, ""),
+            ("GET /fixture.txt", None, "", 404, false, ""),
+            ("POST /peers", Some("fixture-token"), "", 405, false, ""),
+            ("OPTIONS /api/peers", None, "", 204, false, ""),
+            (
+                "OPTIONS /api/peers",
+                Some("fixture-token"),
+                "",
+                204,
+                true,
+                "",
+            ),
+            ("GET /api/asn", Some("fixture-token"), "", 401, true, ""),
+            (
+                "GET /api/asn?ip=192.168.0.1",
+                Some("fixture-token"),
+                "Authorization: bEaReR fixture-token\r\n",
+                200,
+                true,
+                "",
+            ),
+        ];
+        std::thread::scope(|scope| -> anyhow::Result<()> {
+            let worker = scope.spawn(|| -> anyhow::Result<()> {
+                let (tx, _rx) = std::sync::mpsc::sync_channel(0);
+                let mut health = HealthReader::default();
+                for (_, token, ..) in cases {
+                    let request = server
+                        .recv_timeout(Duration::from_secs(2))?
+                        .expect("test request");
+                    handle_one(request, token, Some(&web), &tx, &mut health);
+                }
+                Ok(())
+            });
+            for (request, _, extra, status, cors, expected_body) in cases {
+                let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
+                stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                write!(
+                    stream,
+                    "{request} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{extra}\r\n"
+                )?;
+                let mut response = String::new();
+                stream.read_to_string(&mut response)?;
+                let (headers, body) = response.split_once("\r\n\r\n").expect("HTTP response");
+                assert!(
+                    headers.starts_with(&format!("HTTP/1.1 {status} ")),
+                    "{request}: {headers}"
+                );
+                let headers = headers.to_ascii_lowercase();
+                assert_eq!(
+                    headers.contains("access-control-allow-origin: *"),
+                    cors,
+                    "{request}"
+                );
+                assert!(!body.contains("outside the web root"));
+                if status == 200 && request.ends_with("/peers") {
+                    assert_eq!(body, expected_body);
+                } else if status == 204 {
+                    assert!(body.is_empty());
+                    assert!(!headers.contains("content-length:"));
+                } else if status == 405 {
+                    assert!(headers.contains("allow: get, head"));
+                }
+            }
+            worker.join().expect("HTTP test thread")?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive_but_tokens_match_exactly() {
+        for scheme in ["Bearer", "bearer", "BEARER"] {
+            let header = Header::from_bytes(
+                b"Authorization",
+                format!("{scheme} fixture-token").as_bytes(),
+            )
+            .unwrap();
+            assert!(authorized(&[header], "", Some("fixture-token")));
+        }
+        let wrong_case = Header::from_bytes(b"Authorization", b"Bearer Fixture-token").unwrap();
+        assert!(!authorized(&[wrong_case], "", Some("fixture-token")));
+        let wrong_scheme = Header::from_bytes(b"Authorization", b"Basic fixture-token").unwrap();
+        assert!(!authorized(&[wrong_scheme], "", Some("fixture-token")));
+        assert!(!authorized(&[], "", Some("fixture-token")));
+        assert!(authorized(
+            &[],
+            "token=fixture-token",
+            Some("fixture-token")
+        ));
+        assert!(!authorized(
+            &[],
+            "token=fixture-token-extra",
+            Some("fixture-token")
+        ));
+        assert!(authorized(&[], "", None));
+    }
 
     #[test]
     fn token_comparison_requires_exact_bytes() {
@@ -721,8 +1091,21 @@ mod tests {
 
     #[test]
     fn percent_decode_handles_utf8_and_incomplete_escapes() {
-        assert_eq!(percent_decode("%E4%B8%AD"), "中");
-        assert_eq!(percent_decode("%中文"), "%中文");
+        for scalar in (0..=0x10ffff).step_by(17).filter_map(char::from_u32) {
+            let mut utf8 = [0; 4];
+            let text: &str = scalar.encode_utf8(&mut utf8);
+            let encoded = text
+                .bytes()
+                .map(|byte| format!("%{byte:02X}"))
+                .collect::<String>();
+            assert_eq!(percent_decode(&encoded), text);
+            if !scalar.is_ascii() {
+                for prefix in ["%", "%A"] {
+                    let malformed = format!("{prefix}{scalar}");
+                    assert_eq!(percent_decode(&malformed), malformed);
+                }
+            }
+        }
         assert_eq!(percent_decode("%A"), "%A");
     }
 }
@@ -741,9 +1124,13 @@ pub fn usage_api() {
     println!("  顶层别名: procnet token [new|show|delete]");
     println!();
     println!("端点（GET, JSON；配了 token 时需 Authorization: Bearer <tok> 或 ?token=<tok>）:");
-    println!("  /api/health                              服务状态 + 数据新鲜度");
+    println!(
+        "  /api/health[?count=0]                    服务状态 + 数据新鲜度，count=0 可省略总行数"
+    );
     println!("  /api/traffic?since=<sec>&pid=<tgid>      窗口内每进程流量（默认 since=3600）");
-    println!("  /api/peers?since=<sec>&pid=<tgid>&pid_prefix=<digits>&name=<name>&top=<n>&asn=<0|1>");
+    println!(
+        "  /api/peers?since=<sec>&pid=<tgid>&pid_prefix=<digits>&name=<name>&top=<n>&asn=<0|1>"
+    );
     println!("                                           进程×对端 top N，附本地 ASN 缓存（默认 top=20）");
     println!("  /api/peer-ips?since=<sec>                 按 socket 对端 IP 汇总流量");
     println!("  /api/asn?ip=<a,b,c>                      IP 归属（缓存→在线降级链；私网本地过滤）");

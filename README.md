@@ -33,23 +33,14 @@ Download the archive for your machine from the [latest GitHub Release](https://g
 | Linux arm64 | `procnet-linux-aarch64.tar.gz` | `procnet` |
 | Apple Silicon macOS | `procnet-mac-aarch64.tar.gz` | `procnet-mac` |
 
-From the download directory, extract and install the executable. This example uses Linux x86_64. For another platform, substitute the archive and executable names from the table.
-
-Run `sha256sum procnet-linux-x86_64.tar.gz` (macOS uses `shasum -a 256`) and compare the result with the asset's SHA-256 digest on GitHub. Continue only if they match. If Gatekeeper blocks a browser download on macOS, download the same release asset using `curl -fL -o <archive> <asset-url>` and verify its digest again before installing.
+From the download directory, extract the archive and run the executable. This example uses Linux x86_64. For another platform, use the archive and executable names from the table.
 
 ```sh
-(
-  set -e
-  scratch=$(mktemp -d)
-  trap 'rm -rf "$scratch"' EXIT
-  tar -xOzf procnet-linux-x86_64.tar.gz procnet > "$scratch/procnet"
-  mkdir -p "$HOME/.local/bin"
-  install -m 0755 "$scratch/procnet" "$HOME/.local/bin/procnet"
-  "$HOME/.local/bin/procnet" --version
-)
+tar -xzf procnet-linux-x86_64.tar.gz
+./procnet --version
 ```
 
-Add `~/.local/bin` to `PATH` to run the executable by name.
+To verify the download before extracting, compare `sha256sum procnet-linux-x86_64.tar.gz` (or `shasum -a 256` on macOS) with the SHA-256 digest on the release page. To run ProcNet from any directory, move the extracted executable to a directory on your `PATH`.
 
 ### Agent installation
 
@@ -93,7 +84,7 @@ Restart running collectors or API processes when convenient to load the new exec
 
 ## ASN / IP intelligence
 
-Linux `peers` resolves addresses through the ip-api.com batch API (`core/asn.rs`) and stores results in a 7-day JSON cache at `~/.cache/procnet/asn-cache.json`. The `asn` and `whois` commands, along with the macOS backend, use the multi-source fallback chain (`core/ipintel.rs`), which checks the local SQLite cache first:
+The `peers`, `asn`, and `whois` commands use the multi-source lookup in `core/src/ipintel.rs`, which checks the local SQLite cache first:
 
     1. SQLite asn_cache (7-day TTL) — fresh hits are used directly; stale entries are returned with a marker
     2. Batch: ip-api.com/batch (free, the main source, ≤100 IPs per request)
@@ -104,7 +95,7 @@ Linux `peers` resolves addresses through the ip-api.com batch API (`core/asn.rs`
        ip138 (no key: CN fallback)
 
 - API keys are set with `procnet config set <source> <key>` and stored in the platform config directory (Linux `~/.config/procnet/config.toml`, macOS `~/Library/Application Support/procnet/config.toml`, mode 600). `config list` shows masked values only.
-- Private and reserved addresses are filtered locally and never sent to any API (IPv4: 10/8, 172.16/12, 192.168/16, 100.64/10, 169.254/16, 198.18/16, 127/8, 0/8, 224/4; IPv6: ::, ::1, fc00::/7, fe80::/10, ff00::/8).
+- Private and reserved addresses are filtered locally and never sent to any API. IPv4 includes 10/8, 172.16/12, 192.168/16, 100.64/10, 169.254/16, 198.18/15, 127/8, 0/8, and 224/4; IPv6 includes private/reserved ranges and IANA special-purpose prefixes marked not globally reachable. Explicit globally reachable IANA allocations remain eligible for ASN lookup ([registry](https://www.iana.org/assignments/iana-ipv6-special-registry)).
 - Cache entries expire after 7 days and are not re-queried before expiry.
 - ip-api.com free tier: 45 requests/min and ≤100 IPs per request; batches are spaced 1.4 seconds apart.
 - If an API call fails or times out (20-second hard limit), fall back to the stale cache; if no cached entry exists, show `-`.
@@ -150,4 +141,4 @@ Differences from the Linux version:
 - Without root, only the current user's process traffic is visible (nettop limitation); use `sudo` for system-wide data.
 - No CONNS column (nettop does not provide connection counts).
 - No `iface` mode; a `netstat -ib` parser could add it later.
-- ASN caching, formatting, and private-address filtering (including the 198.18/16 TUN range) are identical to Linux.
+- ASN caching, formatting, and private-address filtering (including the 198.18/15 TUN range) are identical to Linux.

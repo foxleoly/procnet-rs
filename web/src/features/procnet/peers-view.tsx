@@ -42,10 +42,10 @@ const destinationSources: Record<string, string> = {
   http_host: 'HTTP Host',
 }
 
-export function PeersView() {
+export function PeersView({ initialPid }: { initialPid?: number }) {
   const [since, setSince] = useState('3600')
   const [top, setTop] = useState('20')
-  const [processFilter, setProcessFilter] = useState('')
+  const [processFilter, setProcessFilter] = useState(String(initialPid ?? ''))
   const latestRequest = useRef(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<unknown>(null)
@@ -61,12 +61,14 @@ export function PeersView() {
     const request = ++latestRequest.current
     const filter = processFilter.trim()
     const isPid = /^\d+$/.test(filter)
+    const exactPid = filter === String(initialPid) ? initialPid : undefined
     setError(null)
     procnetApi
       .peers({
         since: Number(since),
         top: Number(top),
-        pidPrefix: isPid ? filter : undefined,
+        pid: exactPid,
+        pidPrefix: isPid && exactPid === undefined ? filter : undefined,
         name: isPid ? undefined : filter,
       })
       .then((r) => {
@@ -79,7 +81,7 @@ export function PeersView() {
         setError(e)
         setLoading(false)
       })
-  }, [since, top, processFilter])
+  }, [since, top, processFilter, initialPid])
 
   usePolling(load, 10_000, true)
 

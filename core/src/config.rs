@@ -4,7 +4,7 @@
 //! 支持的源：ipinfo、iplocate、ipip、ipfo（ip-api / RIPEstat / ip138 免 key，
 //! 不在此处配置）。key 只落本地，list 时脱敏显示，绝不进日志/流量输出。
 
-use std::{collections::HashMap, fs, path::PathBuf};
+use std::{fs, path::PathBuf};
 
 use anyhow::Result;
 
@@ -184,31 +184,14 @@ fn warn_cleanup(result: Result<()>) {
 }
 
 pub fn describe(cfg: &Config) -> Vec<(String, Option<String>)> {
-    let mut out = Vec::new();
-    if let Some(k) = &cfg.ipinfo {
-        out.push(("ipinfo".into(), Some(mask(k))));
-    }
-    if let Some(k) = &cfg.iplocate {
-        out.push(("iplocate".into(), Some(mask(k))));
-    }
-    if let Some(k) = &cfg.ipip {
-        out.push(("ipip".into(), Some(mask(k))));
-    }
-    if let Some(k) = &cfg.ipfo {
-        out.push(("ipfo".into(), Some(mask(k))));
-    }
-    out
+    SOURCES.iter().filter_map(|&source| {
+        key_of(cfg, source).map(|key| (source.into(), Some(mask(key))))
+    }).collect()
 }
 
 /// 某源是否已配置 key
 pub fn has_key(cfg: &Config, source: &str) -> bool {
-    match source {
-        "ipinfo" => cfg.ipinfo.is_some(),
-        "iplocate" => cfg.iplocate.is_some(),
-        "ipip" => cfg.ipip.is_some(),
-        "ipfo" => cfg.ipfo.is_some(),
-        _ => false,
-    }
+    key_of(cfg, source).is_some()
 }
 
 /// 供 ipintel 用的便捷访问
@@ -220,10 +203,4 @@ pub fn key_of<'a>(cfg: &'a Config, source: &str) -> Option<&'a str> {
         "ipfo" => cfg.ipfo.as_deref(),
         _ => None,
     }
-}
-
-// 保留 HashMap 避免未使用告警（将来可放更多源）
-#[allow(dead_code)]
-fn _unused() -> HashMap<String, String> {
-    HashMap::new()
 }

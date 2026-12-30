@@ -9,13 +9,13 @@
 //! 低 32 位是 tid（线程级唯一），同一线程的 send/recv 嵌套调用不会串。
 
 use aya_ebpf::{
-    EbpfContext as _,
+    bindings::BPF_NOEXIST,
     helpers::{
         bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_probe_read_kernel,
         bpf_probe_read_kernel_buf,
     },
     macros::{kprobe, kretprobe, map},
-    maps::{HashMap, LruHashMap},
+    maps::{LruHashMap, LruPerCpuHashMap},
     programs::{ProbeContext, RetProbeContext},
 };
 use procnet_types::{AF_INET, AF_INET6, PeerKey, PeerVal, ProcVal};
@@ -33,11 +33,12 @@ const OFF_DPORT: u64 = 12;
 const OFF_FAMILY: u64 = 16;
 const OFF_DADDR6: u64 = 56;
 
+// Per-CPU values make map counter updates independent across CPUs without eBPF atomics.
 #[map]
-static PROC_STATS: HashMap<u64, ProcVal> = HashMap::with_max_entries(4096, 0);
+static PROC_STATS: LruPerCpuHashMap<u64, ProcVal> = LruPerCpuHashMap::with_max_entries(4096, 0);
 
 #[map]
-static PEER_STATS: LruHashMap<PeerKey, PeerVal> = LruHashMap::with_max_entries(8192, 0);
+static PEER_STATS: LruPerCpuHashMap<PeerKey, PeerVal> = LruPerCpuHashMap::with_max_entries(8192, 0);
 
 #[map]
 static SK_STASH: LruHashMap<u64, u64> = LruHashMap::with_max_entries(4096, 0);
@@ -60,12 +61,24 @@ fn unstash_sk() -> Option<u64> {
 // 从寄存器取出的指针必须经 probe_read 读，直接解引用会被 verifier 拒绝。
 #[inline(always)]
 unsafe fn read_u16(sk: u64, off: u64) -> Option<u16> {
-    bpf_probe_read_kernel(((sk + off) as *const u16)).ok()
+    bpf_probe_read_kernel((sk + off) as *const u16).ok()
 }
 
 #[inline(always)]
 unsafe fn read_bytes(sk: u64, off: u64, dst: &mut [u8]) {
     let _ = bpf_probe_read_kernel_buf((sk + off) as *const u8, dst);
+}
+
+#[inline(always)]
+fn proc_value(tgid: u64) -> Option<*mut ProcVal> {
+    PROC_STATS.get_ptr_mut(&tgid).or_else(|| {
+        let mut value = ProcVal::ZERO;
+        if let Ok(comm) = bpf_get_current_comm() {
+            value.comm = comm;
+        }
+        let _ = PROC_STATS.insert(&tgid, &value, u64::from(BPF_NOEXIST));
+        PROC_STATS.get_ptr_mut(&tgid)
+    })
 }
 
 /// 记一次字节收发：rx=false 发送 / true 接收
@@ -76,14 +89,7 @@ fn account(bytes: u64, rx: bool, sk: Option<u64>, tcp: bool) {
     let pkey = bpf_get_current_pid_tgid() >> 32;
 
     // 每进程聚合：没有条目就先建（带上 comm）
-    if PROC_STATS.get_ptr(&pkey).is_none() {
-        let mut nv = ProcVal::ZERO;
-        if let Ok(comm) = bpf_get_current_comm() {
-            nv.comm = comm;
-        }
-        let _ = PROC_STATS.insert(&pkey, &nv, 0);
-    }
-    if let Some(pv) = PROC_STATS.get_ptr_mut(&pkey) {
+    if let Some(pv) = proc_value(pkey) {
         unsafe {
             if rx {
                 (*pv).rx = (*pv).rx.saturating_add(bytes);
@@ -114,10 +120,11 @@ fn account(bytes: u64, rx: bool, sk: Option<u64>, tcp: bool) {
             }
         }
     }
-    if PEER_STATS.get_ptr(&pk).is_none() {
-        let _ = PEER_STATS.insert(&pk, &PeerVal::ZERO, 0);
-    }
-    if let Some(qv) = PEER_STATS.get_ptr_mut(&pk) {
+    let peer = PEER_STATS.get_ptr_mut(&pk).or_else(|| {
+        let _ = PEER_STATS.insert(&pk, &PeerVal::ZERO, u64::from(BPF_NOEXIST));
+        PEER_STATS.get_ptr_mut(&pk)
+    });
+    if let Some(qv) = peer {
         unsafe {
             if rx {
                 (*qv).rx = (*qv).rx.saturating_add(bytes);
@@ -236,39 +243,20 @@ fn r_udpv6_recvmsg(ctx: RetProbeContext) -> u32 {
     0
 }
 
-// ---- TCP connect：只数连接数（proc_val.conns）----
 #[kprobe]
-fn k_tcp_connect(ctx: ProbeContext) -> u32 {
-    let _ = ctx;
-    let pkey = bpf_get_current_pid_tgid() >> 32; // 按进程聚合
-    if PROC_STATS.get_ptr(&pkey).is_none() {
-        let mut nv = ProcVal::ZERO;
-        if let Ok(comm) = bpf_get_current_comm() {
-            nv.comm = comm;
-        }
-        let _ = PROC_STATS.insert(&pkey, &nv, 0);
-    }
-    if let Some(pv) = PROC_STATS.get_ptr_mut(&pkey) {
-        unsafe {
-            (*pv).conns = (*pv).conns.saturating_add(1);
-        }
-    }
-    0
+fn k_tcp_connect(_ctx: ProbeContext) -> u32 {
+    count_connection()
 }
 
-// ---- UDPv6 connect：补 v6 连接计数 ----
 #[kprobe]
-fn k_udpv6_connect(ctx: ProbeContext) -> u32 {
-    let _ = ctx;
+fn k_udpv6_connect(_ctx: ProbeContext) -> u32 {
+    count_connection()
+}
+
+#[inline(always)]
+fn count_connection() -> u32 {
     let pkey = bpf_get_current_pid_tgid() >> 32;
-    if PROC_STATS.get_ptr(&pkey).is_none() {
-        let mut nv = ProcVal::ZERO;
-        if let Ok(comm) = bpf_get_current_comm() {
-            nv.comm = comm;
-        }
-        let _ = PROC_STATS.insert(&pkey, &nv, 0);
-    }
-    if let Some(pv) = PROC_STATS.get_ptr_mut(&pkey) {
+    if let Some(pv) = proc_value(pkey) {
         unsafe {
             (*pv).conns = (*pv).conns.saturating_add(1);
         }

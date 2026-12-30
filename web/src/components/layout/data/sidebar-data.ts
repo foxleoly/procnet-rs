@@ -1,16 +1,12 @@
 import {
   Activity,
   Globe,
+  Palette,
   Settings,
 } from 'lucide-react'
 import { type SidebarData } from '../types'
 
 export const sidebarData: SidebarData = {
-  user: {
-    name: 'procnet',
-    email: 'procnet-rs · 流量记账',
-    avatar: '/avatars/shadcn.jpg',
-  },
   navGroups: [
     {
       title: 'ProcNet',
@@ -34,6 +30,11 @@ export const sidebarData: SidebarData = {
           title: 'API 连接',
           url: '/api-settings',
           icon: Settings,
+        },
+        {
+          title: '外观',
+          url: '/settings/appearance',
+          icon: Palette,
         },
       ],
     },

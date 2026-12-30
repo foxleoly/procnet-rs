@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use procnet_core::asn::AsnInfo;
+use procnet_core::command::{config_command, parse_secs};
 use procnet_core::fmt::{comm_of, dst_ip, fmt_bytes, is_private};
 use procnet_core::api;
 mod handshake;
@@ -56,52 +57,15 @@ fn main() -> Result<()> {
             if args.len() < 2 {
                 bail!("用法: procnet asn <ip>...");
             }
-            run_asn(&args[1..])
+            procnet_core::ipintel::run_asn(&args[1..])
         }
         "whois" => {
             if args.len() < 2 {
                 bail!("用法: procnet whois <ip>...（深查，逐个走在线源）");
             }
-            run_whois(&args[1..])
+            procnet_core::ipintel::run_whois(&args[1..])
         }
-        "config" => {
-            let sub = args.get(1).map(|s| s.as_str()).unwrap_or("list");
-            match sub {
-                "set" => {
-                    if args.len() < 4 {
-                        bail!("用法: procnet config set <源> <key>（源: ipinfo/iplocate/ipip/ipfo）");
-                    }
-                    procnet_core::config::set(&args[2], &args[3])?;
-                    println!("已写入: {}={}", args[2], procnet_core::config::mask(&args[3]));
-                }
-                "rm" => {
-                    if args.len() < 3 {
-                        bail!("用法: procnet config rm <源>");
-                    }
-                    procnet_core::config::rm(&args[2])?;
-                    println!("已删除: {}", args[2]);
-                }
-                "list" => {
-                    let cfg = procnet_core::config::load()?;
-                    let d = procnet_core::config::describe(&cfg);
-                    if d.is_empty() {
-                        println!("（未配置任何源的 key；免 key 源: ip-api/RIPEstat/iplocate(单查)/ipinfo(匿名)/ip138）");
-                    } else {
-                        for (s, k) in d {
-                            println!("{:<10} {}", s, k.unwrap_or_default());
-                        }
-                    }
-                }
-                "test" => {
-                    if args.len() < 3 {
-                        bail!("用法: procnet config test <源>");
-                    }
-                    test_source(&args[2])?;
-                }
-                other => bail!("config 子命令: set / rm / list / test（得到: {other}）"),
-            }
-            Ok(())
-        }
+        "config" => config_command("procnet", &args[1..], test_source),
         "log" => {
             let interval = parse_secs(args.get(1), 2)?;
             let duration = match args.get(2).map(String::as_str) {
@@ -149,19 +113,6 @@ fn main() -> Result<()> {
     }
 }
 
-fn parse_secs(arg: Option<&String>, default: usize) -> Result<usize> {
-    match arg {
-        None => Ok(default),
-        Some(s) => {
-            let n: usize = s.parse().map_err(|_| anyhow::anyhow!("秒数无效: {s}"))?;
-            if !(1..=3600).contains(&n) {
-                bail!("秒数需在 1..=3600");
-            }
-            Ok(n)
-        }
-    }
-}
-
 fn usage() {
     println!("procnet — 按进程 × 目的IP 的网络流量记账（eBPF/aya + ip-api.com ASN）");
     println!();
@@ -196,8 +147,7 @@ fn load_bpf() -> Result<aya::Ebpf> {
     for (prog, func) in PROBES {
         let p: &mut aya::programs::KProbe = bpf
             .program_mut(prog)
-            .map(|p| p)
-            .context(format!("找不到程序 {prog}"))?
+            .with_context(|| format!("找不到程序 {prog}"))?
             .try_into()?;
         p.load().with_context(|| format!("装载 {prog} 失败"))?;
         p.attach(func, 0).with_context(|| format!("附加 {prog} → {func} 失败"))?;
@@ -207,22 +157,46 @@ fn load_bpf() -> Result<aya::Ebpf> {
 
 fn read_procs(bpf: &mut aya::Ebpf) -> Result<Vec<(u64, ProcVal)>> {
     let m = bpf.map_mut("PROC_STATS").context("找不到 PROC_STATS map")?;
-    let map: aya::maps::HashMap<_, u64, ProcVal> = m.try_into()?;
+    let map: aya::maps::PerCpuHashMap<_, u64, ProcVal> = m.try_into()?;
     let mut out = Vec::new();
     for item in map.iter() {
-        out.push(item?);
+        let (key, values) = item?;
+        out.push((key, aggregate_proc_values(values.iter().copied())));
     }
     Ok(out)
 }
 
+fn aggregate_proc_values(values: impl IntoIterator<Item = ProcVal>) -> ProcVal {
+    let mut total = ProcVal::ZERO;
+    for value in values {
+        if total.comm == [0; procnet_types::COMM_LEN] && value.comm != [0; procnet_types::COMM_LEN] {
+            total.comm = value.comm;
+        }
+        total.tx = total.tx.saturating_add(value.tx);
+        total.rx = total.rx.saturating_add(value.rx);
+        total.conns = total.conns.saturating_add(value.conns);
+    }
+    total
+}
+
 fn read_peers(bpf: &mut aya::Ebpf) -> Result<Vec<(PeerKey, PeerVal)>> {
     let m = bpf.map_mut("PEER_STATS").context("找不到 PEER_STATS map")?;
-    let map: aya::maps::HashMap<_, PeerKey, PeerVal> = m.try_into()?;
+    let map: aya::maps::PerCpuHashMap<_, PeerKey, PeerVal> = m.try_into()?;
     let mut out = Vec::new();
     for item in map.iter() {
-        out.push(item?);
+        let (key, values) = item?;
+        let total = aggregate_peer_values(values.iter().copied());
+        out.push((key, total));
     }
     Ok(out)
+}
+
+fn aggregate_peer_values(values: impl IntoIterator<Item = PeerVal>) -> PeerVal {
+    values.into_iter().fold(PeerVal::ZERO, |mut total, value| {
+        total.tx = total.tx.saturating_add(value.tx);
+        total.rx = total.rx.saturating_add(value.rx);
+        total
+    })
 }
 
 fn run_snap(secs: usize) -> Result<()> {
@@ -301,8 +275,8 @@ fn print_peers_table(
     handshakes: Option<&handshake::Handshakes>,
 ) {
     println!(
-        "{:<8} {:<16} {:<40} {:>10} {:>10} {:<38} {}",
-        "PID", "COMM", "PEER", "TX", "RX", "ASN/归属", "HOST"
+        "{:<8} {:<16} {:<40} {:>10} {:>10} {:<38} HOST",
+        "PID", "COMM", "PEER", "TX", "RX", "ASN/归属"
     );
     let mut rows: Vec<&(PeerKey, PeerVal)> = peers.iter().collect();
     if rows.is_empty() {
@@ -314,7 +288,7 @@ fn print_peers_table(
         let pid = k.pid_tgid as u32;
         let comm = comm_by_pid
             .get(&k.pid_tgid)
-            .map(|c| comm_of(c))
+            .map(comm_of)
             .unwrap_or_else(|| "?".to_string());
         let port = u16::from_be(k.dport);
         let (dst, asn_cell) = match dst_ip(k.family, &k.daddr) {
@@ -438,87 +412,6 @@ fn read_netdev() -> Result<Vec<(String, u64, u64)>> {
     Ok(out)
 }
 
-fn run_asn(ips: &[String]) -> Result<()> {
-    let mut results: Vec<(String, String)> = Vec::new();
-    let mut public: Vec<String> = Vec::new();
-    for ip in ips {
-        let t = ip.trim().to_lowercase();
-        if t == "0.0.0.0" || t == "::" {
-            results.push((ip.clone(), "未连接".to_string()));
-            continue;
-        }
-        // ::ffff:x.x.x.x 按 IPv4 处理
-        let norm = if let Some(v4) = t.strip_prefix("::ffff:") {
-            if !v4.contains(':') {
-                v4.to_string()
-            } else {
-                t.clone()
-            }
-        } else {
-            t.clone()
-        };
-        if is_private(&norm) {
-            results.push((ip.clone(), "内网/保留".to_string()));
-            continue;
-        }
-        public.push(norm);
-    }
-    let (asn_map, src_map) = procnet_core::ipintel::resolve_with_source(&public);
-    for ip in &public {
-        let cell = match asn_map.get(ip) {
-            Some(Some(info)) => info.display(),
-            _ => "-".to_string(),
-        };
-        results.push((ip.clone(), cell));
-    }
-    for (ip, cell) in &results {
-        let s = src_map.get(ip).map(|s| s.as_str()).unwrap_or("-");
-        println!("{:<20} {:<34}  [{s}]", ip, cell);
-    }
-    if !public.is_empty() {
-        println!();
-        println!("# IP 归属: 本地缓存 → ip-api.com → 兜底源（私网地址不查询）");
-    }
-    Ok(())
-}
-
-/// whois 深查：逐个 IP 走全源链
-fn run_whois(ips: &[String]) -> Result<()> {
-    // 私网/保留/空地址本地过滤，绝不外发（与 asn 模式一致）
-    let mut local: Vec<(String, String)> = Vec::new();
-    let mut public: Vec<String> = Vec::new();
-    for ip in ips {
-        let t = ip.trim().to_lowercase();
-        if t.is_empty() || t == "0.0.0.0" || t == "::" {
-            local.push((ip.clone(), "未连接".into()));
-            continue;
-        }
-        let norm = if let Some(v4) = t.strip_prefix("::ffff:") {
-            if !v4.contains(':') { v4.to_string() } else { t.clone() }
-        } else {
-            t.clone()
-        };
-        if procnet_core::fmt::is_private(&norm) {
-            local.push((ip.clone(), "内网/保留".into()));
-            continue;
-        }
-        public.push(norm);
-    }
-    let (m, src_map) = procnet_core::ipintel::resolve_with_source(&public);
-    for ip in &public {
-        let cell = match m.get(ip) {
-            Some(Some(info)) => info.display(),
-            _ => "-".to_string(),
-        };
-        let s = src_map.get(ip).map(|s| s.as_str()).unwrap_or("-");
-        println!("{:<20} {:<36}  [来源: {s}]", ip, cell);
-    }
-    for (ip, cell) in &local {
-        println!("{:<20} {:<36}  [本地: {}]", ip, cell, cell);
-    }
-    Ok(())
-}
-
 /// 测试某源可用性（用 8.8.8.8 试查）
 fn test_source(source: &str) -> Result<()> {
     if !["ipinfo", "iplocate", "ipip", "ipfo"].contains(&source) {
@@ -598,7 +491,7 @@ fn run_log(interval: usize, duration: usize) -> Result<()> {
             }
             let comm = comm_by_pid
                 .get(&k.pid_tgid)
-                .map(|c| comm_of(c))
+                .map(comm_of)
                 .unwrap_or_else(|| "?".to_string());
             let peer = dst_ip(k.family, &k.daddr)
                 .map(|ip| format!("{}:{}", ip, u16::from_be(k.dport)))
@@ -632,5 +525,42 @@ fn run_log(interval: usize, duration: usize) -> Result<()> {
     queue.finish()?;
     println!("log 结束。查询: procnet query --last 3600");
     Ok(())
+}
+
+#[cfg(test)]
+mod per_cpu_map_tests {
+    use super::{aggregate_peer_values, aggregate_proc_values};
+    use procnet_types::{PeerVal, ProcVal};
+
+    #[test]
+    fn aggregation_conserves_every_cpu_counter_across_cpus_and_order() {
+        for cpus in 1_u64..=128 {
+            let processes: Vec<_> = (0..cpus).map(|cpu| {
+                let mut value = ProcVal::ZERO;
+                value.comm[..7].copy_from_slice(b"procnet");
+                value.tx = cpu;
+                value.rx = cpu.saturating_mul(3);
+                value.conns = cpu.saturating_mul(2);
+                value
+            }).collect();
+            let peers: Vec<_> = (0..cpus).map(|cpu| PeerVal {
+                tx: cpu.saturating_mul(5),
+                rx: cpu.saturating_mul(7),
+            }).collect();
+            let process = aggregate_proc_values(processes.iter().copied());
+            let process_reversed = aggregate_proc_values(processes.iter().rev().copied());
+            let peer = aggregate_peer_values(peers.iter().copied());
+            let peer_reversed = aggregate_peer_values(peers.iter().rev().copied());
+            let sum = cpus.saturating_mul(cpus - 1) / 2;
+            assert_eq!((process.tx, process.rx, process.conns), (sum, sum * 3, sum * 2));
+            assert_eq!(process.comm, *b"procnet\0\0\0\0\0\0\0\0\0");
+            assert_eq!((peer.tx, peer.rx), (sum * 5, sum * 7));
+            assert_eq!((process.tx, process.rx, process.conns),
+                (process_reversed.tx, process_reversed.rx, process_reversed.conns));
+            assert_eq!((peer.tx, peer.rx), (peer_reversed.tx, peer_reversed.rx));
+        }
+        let saturated = aggregate_peer_values([PeerVal { tx: u64::MAX, rx: u64::MAX }, PeerVal { tx: 1, rx: 1 }]);
+        assert_eq!((saturated.tx, saturated.rx), (u64::MAX, u64::MAX));
+    }
 }
 

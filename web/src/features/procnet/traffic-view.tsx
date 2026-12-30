@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useMemo, useRef, useState } from 'react'
+import { Link } from '@tanstack/react-router'
 import {
   Activity,
   ArrowDownToLine,
@@ -288,7 +289,7 @@ export function TrafficView() {
   })
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<unknown>(null)
-  const [health, setHealth] = useState<Health | null>(null)
+  const [health, setHealth] = useState<Pick<Health, 'latest_age_sec'> | null>(null)
   const [rows, setRows] = useState<TrafficRow[]>([])
   const [peerIps, setPeerIps] = useState<PeerIpTraffic | null>(null)
   const [peerIpsLoading, setPeerIpsLoading] = useState(true)
@@ -331,7 +332,7 @@ export function TrafficView() {
         if (request === latestRequest.current) setPeerIpsLoading(false)
       })
     procnetApi
-      .health()
+      .freshness()
       .then((result) => {
         if (request === latestRequest.current) setHealth(result)
       })
@@ -518,7 +519,13 @@ export function TrafficView() {
                             className='bg-muted/50 text-muted-foreground'
                           >
                             <TableCell className='ps-8 font-mono text-xs'>
-                              PID {row.pid}
+                              <Link
+                                to='/peers'
+                                search={{ pid: row.pid }}
+                                className='text-primary underline underline-offset-2'
+                              >
+                                PID {row.pid}
+                              </Link>
                             </TableCell>
                             <TableCell />
                             <TableCell className='text-right tabular-nums'>
