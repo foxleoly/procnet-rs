@@ -49,6 +49,12 @@
 
 Linux 的 `procnet log` 和 `procnet peers` 通过 cgroup v2 上的 eBPF 读取新建 TCP 连接的起始数据，使用内核 BTF 将握手与 socket 流量关联。可识别 TLS SNI、HTTP `Host` 和 HTTP `CONNECT` 目标。使用代理时，socket 对端仍是代理地址。`CONNECT` 显式指定 IP 时单独显示该请求目标 IP。由代理解析域名时，客户端看不到代理最终连接的 IP。历史记录、QUIC 和使用 ECH 的 TLS 等无可见域名的流量显示未知。握手数据保留在有上限的采集缓冲区中，SQLite 只记录识别出的目标及来源。
 
+## 命令行升级
+
+Linux 用 `procnet update`，Apple Silicon Mac 用 `procnet-mac update`。加 `--check` 只检查版本。命令会核对 GitHub Release 提供的 SHA-256 摘要，再原子替换当前路径上的可执行文件。旧版本如果还没有 `update` 命令，需要先手动下载新版。安装在系统目录时，需要对可执行文件所在目录有写权限。
+
+正在运行的采集器或 API 进程重启后才会加载新版本。已安装常驻采集服务时，Linux 可执行 `sudo systemctl restart procnet-log.service`，macOS 可执行 `launchctl kickstart -k "gui/$(id -u)/dev.procnet.mac.collector"`。
+
 ## ASN / IP 信息查询
 
 Linux 下的 `peers` 通过 ip-api.com 批量 API（`core/asn.rs`）解析地址，结果保存在 7 天 JSON 缓存（`~/.cache/procnet/asn-cache.json`）中。`asn`、`whois` 与 macOS 后端走多源降级链（`core/ipintel.rs`），先查本地 SQLite 缓存：

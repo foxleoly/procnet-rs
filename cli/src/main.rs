@@ -43,6 +43,11 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = args.first().map(|s| s.as_str()).unwrap_or("snap");
     match mode {
+        "--version" | "-V" => {
+            println!("procnet {}", procnet_core::VERSION);
+            Ok(())
+        }
+        "update" => procnet_core::update::run("procnet", &args[1..]),
         "snap" => run_snap(parse_secs(args.get(1), 5)?),
         "peers" => run_peers(parse_secs(args.get(1), 5)?),
         "watch" => run_watch(),
@@ -170,6 +175,8 @@ fn usage() {
     println!("  procnet config set <源> <key> | rm <源> | list | test <源>");
     println!("  procnet log [间隔秒] [持续秒]   周期采集流量增量落 SQLite（需 root）");
     println!("  procnet daemon <install|uninstall|status>  安装/管理 systemd 采集服务（需 sudo）");
+    println!("  procnet update [--check]   从 GitHub Release 升级，或仅检查新版本");
+    println!("  procnet --version         显示当前版本");
     println!("  procnet query [--pid N] [--last N] [--by peer|total] [--top N]");
     println!("  procnet api serve [--listen ADDR] [--token T]   本地 JSON API（数据源 log 采集的 SQLite）");
     println!("  procnet api token [new|show|delete]   生成/查看/删除 API token（其他端访问本机数据用）");

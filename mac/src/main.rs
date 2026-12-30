@@ -17,6 +17,11 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = args.first().map(|s| s.as_str()).unwrap_or("snap");
     match mode {
+        "--version" | "-V" => {
+            println!("procnet-mac {}", procnet_core::VERSION);
+            Ok(())
+        }
+        "update" => procnet_core::update::run("procnet-mac", &args[1..]),
         "snap" => nettop::run_snap(parse_secs(args.get(1), 5)?),
         "peers" => nettop::run_peers(parse_secs(args.get(1), 5)?),
         "watch" => nettop::run_watch(),
@@ -130,6 +135,8 @@ fn usage() {
     println!("  procnet-mac watch        周期增量刷新（Ctrl-C 退出）");
     println!("  procnet-mac query [--pid N] [--last N] [--by peer|total] [--top N]");
     println!("  procnet-mac daemon <install|uninstall|status>  安装/管理 LaunchAgent");
+    println!("  procnet-mac update [--check]   从 GitHub Release 升级，或仅检查新版本");
+    println!("  procnet-mac --version         显示当前版本");
     println!("  procnet-mac asn <ip>...  单次 IP→ASN 查询");
     println!();
     println!("提示: 非 root 只能看到本用户进程；全系统数据用 sudo。");

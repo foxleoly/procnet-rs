@@ -10,3 +10,9 @@ pub mod fmt;
 pub mod ipintel;
 pub mod query;
 pub mod spool;
+pub mod update;
+
+pub const VERSION: &str = match option_env!("PROCNET_RELEASE_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};

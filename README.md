@@ -49,6 +49,12 @@ Output columns include PID, process, socket peer, traffic, ASN, and observed hos
 
 On Linux, `procnet log` and `procnet peers` observe the start of outbound TCP connections with eBPF on cgroup v2, using kernel BTF to correlate the handshake with socket counters. The peer table shows TLS SNI, HTTP `Host`, and HTTP `CONNECT` targets when visible. The socket peer is the proxy address for proxied connections. A `CONNECT` target written as an IP is shown as the requested IP. If the proxy resolves a hostname, its upstream IP is only visible at the proxy. Older samples and connections with no visible hostname, such as QUIC or TLS with ECH, have no domain. Packet contents are held only in bounded capture buffers. Only the observed target and its source are written to SQLite.
 
+## Updating
+
+Run `procnet update` on Linux or `procnet-mac update` on Apple Silicon. Add `--check` to check without installing. The updater verifies the GitHub Release archive's SHA-256 digest and replaces the executable in its current location. The first upgrade from a release without this command requires downloading a new binary manually. A system-owned installation requires write access to its binary directory.
+
+Restart running collectors or API processes when convenient to load the new executable. For the installed collector, use `sudo systemctl restart procnet-log.service` on Linux or `launchctl kickstart -k "gui/$(id -u)/dev.procnet.mac.collector"` on macOS.
+
 ## ASN / IP intelligence
 
 Linux `peers` resolves addresses through the ip-api.com batch API (`core/asn.rs`) and stores results in a 7-day JSON cache at `~/.cache/procnet/asn-cache.json`. The `asn` and `whois` commands, along with the macOS backend, use the multi-source fallback chain (`core/ipintel.rs`), which checks the local SQLite cache first:

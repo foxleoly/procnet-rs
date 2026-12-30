@@ -390,7 +390,7 @@ fn api_health(token: Option<&str>) -> (StatusCode, Value) {
         json!({
             "ok": true,
             "app": "procnet",
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": crate::VERSION,
             "auth": if token.is_some() { "token-required" } else { "open-loopback" },
             "db": dbp,
             "now": now,
