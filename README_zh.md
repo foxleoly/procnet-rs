@@ -21,6 +21,42 @@
 
 构建只需 Rust 工具链：`cli/build.rs` 用 nightly + bpf-linker 编译 eBPF 对象并嵌入二进制，生成单文件产物。
 
+## 安装
+
+### 手动安装
+
+从 [GitHub 最新发布页](https://github.com/foxleoly/procnet-rs/releases/latest) 下载对应平台的压缩包。预编译版本无需 Rust 工具链。
+
+| 平台 | 压缩包 | 可执行文件 |
+| --- | --- | --- |
+| Linux x86_64 | `procnet-linux-x86_64.tar.gz` | `procnet` |
+| Linux arm64 | `procnet-linux-aarch64.tar.gz` | `procnet` |
+| Apple Silicon macOS | `procnet-mac-aarch64.tar.gz` | `procnet-mac` |
+
+在下载目录解压并安装。以下以 Linux x86_64 为例，其他平台按表格替换压缩包和可执行文件名。
+
+运行 `sha256sum procnet-linux-x86_64.tar.gz`（macOS 用 `shasum -a 256`），与 GitHub 发布页中该文件的 SHA-256 摘要核对，一致后再继续。如果 macOS 的 Gatekeeper 拦截了浏览器下载的版本，请用 `curl -fL -o <压缩包> <下载地址>` 下载同一发布文件，重新核对摘要后再安装。
+
+```sh
+(
+  set -e
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  tar -xOzf procnet-linux-x86_64.tar.gz procnet > "$scratch/procnet"
+  mkdir -p "$HOME/.local/bin"
+  install -m 0755 "$scratch/procnet" "$HOME/.local/bin/procnet"
+  "$HOME/.local/bin/procnet" --version
+)
+```
+
+把 `~/.local/bin` 加入 `PATH` 后，即可直接使用命令名运行。
+
+### 通过 Agent 安装
+
+把下面的话发给 Agent，让它为当前用户安装 ProcNet 并检查是否可运行。
+
+> 请读取 https://raw.githubusercontent.com/foxleoly/procnet-rs/main/skills/procnet/SKILL.md 并按说明安装 ProcNet。如果下载了发布包，请验证校验和，并告诉我安装后的版本。
+
 ## 构建
 
 依赖：rustup（含 stable 与 nightly，nightly 需带 `rust-src` 组件）以及 bpf-linker。

@@ -21,6 +21,42 @@ Nine kprobe/kretprobe probes on the TCP/UDP send/recv and connect syscalls aggre
 
 Building requires only the Rust toolchain: `cli/build.rs` compiles the eBPF object with nightly + bpf-linker and embeds it in the binary, producing a single file.
 
+## Installation
+
+### Manual installation
+
+Download the archive for your machine from the [latest GitHub Release](https://github.com/foxleoly/procnet-rs/releases/latest). Prebuilt binaries do not require a Rust toolchain.
+
+| Platform | Archive | Executable |
+| --- | --- | --- |
+| Linux x86_64 | `procnet-linux-x86_64.tar.gz` | `procnet` |
+| Linux arm64 | `procnet-linux-aarch64.tar.gz` | `procnet` |
+| Apple Silicon macOS | `procnet-mac-aarch64.tar.gz` | `procnet-mac` |
+
+From the download directory, extract and install the executable. This example uses Linux x86_64. For another platform, substitute the archive and executable names from the table.
+
+Run `sha256sum procnet-linux-x86_64.tar.gz` (macOS uses `shasum -a 256`) and compare the result with the asset's SHA-256 digest on GitHub. Continue only if they match. If Gatekeeper blocks a browser download on macOS, download the same release asset using `curl -fL -o <archive> <asset-url>` and verify its digest again before installing.
+
+```sh
+(
+  set -e
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  tar -xOzf procnet-linux-x86_64.tar.gz procnet > "$scratch/procnet"
+  mkdir -p "$HOME/.local/bin"
+  install -m 0755 "$scratch/procnet" "$HOME/.local/bin/procnet"
+  "$HOME/.local/bin/procnet" --version
+)
+```
+
+Add `~/.local/bin` to `PATH` to run the executable by name.
+
+### Agent installation
+
+Give your agent this prompt to install ProcNet for the current user and check that it runs.
+
+> Read https://raw.githubusercontent.com/foxleoly/procnet-rs/main/skills/procnet/SKILL.md and follow its installation instructions. Verify the checksum of any archive you download and report the installed version.
+
 ## Build
 
 Requirements: rustup with stable and nightly (including the `rust-src` component) plus bpf-linker.
