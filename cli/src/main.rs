@@ -41,6 +41,12 @@ const PROBES: [(&str, &str); 14] = [
 ];
 
 fn main() -> Result<()> {
+    // 恢复 Unix 默认 SIGPIPE：`procnet query | head` 这类管道提前关闭时按 SIGPIPE
+    // 退出（exit 141），而不是在 stdout 上打印 Broken pipe panic。
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = args.first().map(|s| s.as_str()).unwrap_or("snap");
     match mode {

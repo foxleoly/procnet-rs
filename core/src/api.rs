@@ -634,6 +634,8 @@ fn api_peers(query: &str) -> (StatusCode, Value) {
                     let (ip, port) = split_peer(&row.peer);
                     let (target_ip, domain) = match row.host.as_deref() {
                         Some(host) if host.parse::<std::net::IpAddr>().is_ok() => (Some(host), None),
+                        // 未观测到访问目标时，请求目标即 socket 对端 IP
+                        None => (ip.parse::<std::net::IpAddr>().is_ok().then_some(ip.as_str()), None),
                         domain => (None, domain),
                     };
                     let total = i128::from(row.tx) + i128::from(row.rx);

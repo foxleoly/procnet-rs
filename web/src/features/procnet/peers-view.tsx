@@ -25,7 +25,8 @@ const peerColumns = [
   {
     key: 'target_ip',
     label: '请求目标 IP',
-    title: '请求中显式指定的目标 IP，例如 HTTP CONNECT 直填 IP',
+    title:
+      '请求中显式指定的目标 IP（如 HTTP CONNECT 直填 IP）；未观测到访问目标时为 socket 对端 IP',
   },
   {
     key: 'asn',
